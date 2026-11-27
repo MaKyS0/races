@@ -13,7 +13,7 @@ beforeAll(async () => {
   db = await freshDb();
   sql = db.sql;
   await migrate(sql);
-  app = createApp({ sql });
+  app = createApp({ sql, onOrderCreated: () => {} });
 });
 afterAll(async () => db.drop());
 beforeEach(async () => {

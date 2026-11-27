@@ -52,6 +52,7 @@ export interface Amount {
 export interface QuoteLine {
   serviceId: string;
   categoryId: string;
+  categoryName: L10n;
   name: L10n;
   tariffId: string;
   tariffName: L10n;
@@ -133,6 +134,7 @@ export function quote(catalog: Catalog, input: QuoteInput): Quote {
     return {
       serviceId: service.id,
       categoryId: service.categoryId,
+      categoryName: catalog.categories.find((c) => c.id === service.categoryId)?.name ?? { ru: '' },
       name: service.name,
       tariffId: tariff.id,
       tariffName: tariff.name,

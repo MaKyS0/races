@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { migrate, type Sql } from './db';
+import { notifyNewOrder } from './notify';
 import { adminRoutes } from './routes/admin';
 import { assetRoutes } from './routes/assets';
 import { publicRoutes } from './routes/public';
@@ -19,7 +20,13 @@ export type AppEnv = { Variables: { adminId: number } };
 export function createApp(deps: Deps) {
   const sql = deps.sql;
   const now = deps.now ?? (() => new Date());
-  const onOrderCreated = deps.onOrderCreated ?? (() => {});
+  const fetchImpl = deps.fetch ?? ((input, init) => fetch(input, init));
+  const defer =
+    deps.defer ??
+    ((p: Promise<unknown>) => {
+      p.catch((e) => console.error('background task failed', e));
+    });
+  const onOrderCreated = deps.onOrderCreated ?? ((id: number) => defer(notifyNewOrder({ sql, fetch: fetchImpl }, id)));
 
   let ready: Promise<void> | null = null;
   const app = new Hono<AppEnv>().basePath('/api');
@@ -42,6 +49,6 @@ export function createApp(deps: Deps) {
 
   app.route('/', publicRoutes({ sql, now, onOrderCreated }));
   app.route('/', assetRoutes({ sql }));
-  app.route('/admin', adminRoutes({ sql, now }));
+  app.route('/admin', adminRoutes({ sql, now, fetch: fetchImpl }));
   return app;
 }

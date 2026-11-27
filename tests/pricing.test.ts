@@ -91,6 +91,7 @@ describe('quote: lines', () => {
   it('keeps localized names for the order snapshot', () => {
     const r = q({ items: [carpet(3, 2, 'deep')] });
     expect(r.lines[0].name).toEqual({ ru: 'Ковёр синтетический' });
+    expect(r.lines[0].categoryName).toEqual({ ru: 'Ковры', kk: 'Кілемдер' });
     expect(r.lines[0].tariffName).toEqual({ ru: 'Глубокая', kk: 'Терең' });
   });
 });

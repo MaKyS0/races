@@ -9,13 +9,20 @@ import { createAdmin, endSession, normalizeEmail, requireAdmin, startSession, ve
 import type { Sql } from '../db';
 import { decodeImage, readJson } from '../http';
 import { clientIp, hit } from '../ratelimit';
+import { getVapid, pushToAll, saveSiteUrl } from '../push';
 import { getCatalog, getCompany, setKv } from '../repo';
+import { connectBot, getTelegram, linkChats, sendToChats, TelegramError } from '../telegram';
 
 const loginSchema = z.object({ email: z.string().max(200), password: z.string().max(200) });
 const passwordSchema = z.object({ current: z.string().max(200), next: z.string().min(8).max(200) });
 const patchSchema = z
   .object({ status: z.enum(ORDER_STATUSES).optional(), adminNote: z.string().max(2000).optional() })
   .refine((v) => v.status !== undefined || v.adminNote !== undefined);
+const subscriptionSchema = z.object({
+  endpoint: z.url({ protocol: /^https$/ }).max(2000),
+  keys: z.object({ p256dh: z.string().regex(/^[A-Za-z0-9_-]{80,100}$/), auth: z.string().regex(/^[A-Za-z0-9_-]{16,32}$/) }),
+});
+const telegramSchema = z.object({ token: z.string().trim().min(1).max(100) });
 const logoSchema = z.object({
   logo: z.string().max(450_000),
   icons: z.object({ '192': z.string().max(300_000), '512': z.string().max(300_000), '180': z.string().max(300_000) }),
@@ -35,7 +42,7 @@ function kzDayStart(now: Date, daysBack: number): Date {
   return new Date(`${kzToday(now, -daysBack)}T00:00:00+05:00`);
 }
 
-export function adminRoutes({ sql, now }: { sql: Sql; now: () => Date }) {
+export function adminRoutes({ sql, now, fetch: fetchImpl }: { sql: Sql; now: () => Date; fetch: typeof fetch }) {
   const r = new Hono<AppEnv>();
 
   r.post('/login', async (c) => {
@@ -141,8 +148,74 @@ export function adminRoutes({ sql, now }: { sql: Sql; now: () => Date }) {
   });
 
   r.get('/config', async (c) => {
-    const [catalog, company] = await Promise.all([getCatalog(sql), getCompany(sql)]);
-    return c.json({ catalog, company });
+    const [catalog, company, tgState] = await Promise.all([getCatalog(sql), getCompany(sql), getTelegram(sql)]);
+    const telegram = tgState
+      ? { connected: tgState.chats.length > 0, botUsername: tgState.botUsername, chats: tgState.chats, linkUrl: `https://t.me/${tgState.botUsername}?start=${tgState.linkCode}` }
+      : { connected: false, botUsername: null, chats: [], linkUrl: null };
+    return c.json({ catalog, company, telegram });
+  });
+
+  r.get('/push/key', async (c) => c.json({ publicKey: (await getVapid(sql)).publicKey }));
+
+  r.post('/push/subscribe', async (c) => {
+    const parsed = subscriptionSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'validation', fields: issuesToFields(parsed.error.issues) }, 400);
+    const { endpoint, keys } = parsed.data;
+    await sql`
+      insert into app.push_subscriptions (endpoint, p256dh, auth, admin_id) values (${endpoint}, ${keys.p256dh}, ${keys.auth}, ${c.var.adminId})
+      on conflict (endpoint) do update set p256dh = excluded.p256dh, auth = excluded.auth, admin_id = excluded.admin_id`;
+    await saveSiteUrl(sql, c.req.header('origin'));
+    return c.json({ ok: true });
+  });
+
+  r.post('/push/unsubscribe', async (c) => {
+    const body = (await readJson(c)) as { endpoint?: unknown } | undefined;
+    if (typeof body?.endpoint !== 'string') return c.json({ error: 'validation' }, 400);
+    await sql`delete from app.push_subscriptions where endpoint = ${body.endpoint}`;
+    return c.json({ ok: true });
+  });
+
+  r.post('/push/test', async (c) => {
+    const result = await pushToAll(sql, fetchImpl, { title: 'Проверка уведомлений', body: 'Так будут приходить новые заказы.', url: '/admin/', tag: 'test' });
+    return c.json(result);
+  });
+
+  r.post('/telegram', async (c) => {
+    const parsed = telegramSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'validation' }, 400);
+    try {
+      const state = await connectBot(sql, fetchImpl, parsed.data.token);
+      await saveSiteUrl(sql, c.req.header('origin'));
+      return c.json({ botUsername: state.botUsername, linkUrl: `https://t.me/${state.botUsername}?start=${state.linkCode}`, chats: state.chats });
+    } catch (e) {
+      if (e instanceof TelegramError) return c.json({ error: 'telegram', message: e.message }, 400);
+      throw e;
+    }
+  });
+
+  r.post('/telegram/link', async (c) => {
+    try {
+      const found = await linkChats(sql, fetchImpl);
+      if (found.length === 0) return c.json({ error: 'no_start' }, 404);
+      const state = await getTelegram(sql);
+      if (state) await sendToChats(fetchImpl, { ...state, chats: found }, 'Готово. Сюда будут приходить новые заказы.');
+      return c.json({ chats: state?.chats ?? found });
+    } catch (e) {
+      if (e instanceof TelegramError) return c.json({ error: 'telegram', message: e.message }, 400);
+      throw e;
+    }
+  });
+
+  r.post('/telegram/test', async (c) => {
+    const state = await getTelegram(sql);
+    if (!state || state.chats.length === 0) return c.json({ error: 'not_connected' }, 400);
+    const results = await sendToChats(fetchImpl, state, 'Проверка: так будут приходить новые заказы.');
+    return c.json({ sent: results.filter((r) => r.status === 'fulfilled').length });
+  });
+
+  r.delete('/telegram', async (c) => {
+    await sql`delete from app.kv where key = 'telegram'`;
+    return c.json({ ok: true });
   });
 
   r.put('/catalog', bodyLimit({ maxSize: 512 * 1024 }), async (c) => {
