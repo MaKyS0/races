@@ -9,3 +9,4 @@ test-results/
 deploy/.env
 *.log
 .DS_Store
+deploy/backups/
