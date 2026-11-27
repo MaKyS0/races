@@ -1,7 +1,6 @@
 node_modules/
 dist/
 dist-server/
-supabase/functions/api/index.js
 supabase/.temp/
 test-results/
 .env

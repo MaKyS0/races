@@ -1,8 +1,11 @@
-// Bundles the API for Supabase Edge Functions (Deno) into supabase/functions/api/index.js.
-// Hono and Zod are bundled; postgres.js is loaded by Deno from npm.
+// Bundles our API code for Supabase Edge Functions (Deno) into supabase/functions/api/index.js.
+// Third-party packages stay as pinned npm: imports that Supabase resolves at deploy time, so the
+// uploaded file is only our own code. Any node: import fails the build: the edge code is Web APIs only.
+import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 
-const POSTGRES = 'npm:postgres@3.4.9';
+const version = (pkg) => JSON.parse(readFileSync(`node_modules/${pkg}/package.json`, 'utf8')).version;
+const NPM = { hono: version('hono'), zod: version('zod'), postgres: version('postgres') };
 
 await build({
   entryPoints: ['src/server/deno.ts'],
@@ -11,20 +14,16 @@ await build({
   platform: 'neutral',
   format: 'esm',
   target: 'es2022',
-  mainFields: ['module', 'main'],
-  conditions: ['deno', 'worker', 'import', 'default'],
-  legalComments: 'none',
   minify: true,
+  legalComments: 'none',
   plugins: [
     {
-      name: 'npm-postgres',
+      name: 'npm-specifiers',
       setup(b) {
-        b.onResolve({ filter: /^postgres$/ }, () => ({ path: POSTGRES, external: true }));
-        // z.locales (40+ languages, ~350 KB) is never used; the English default stays.
-        b.onResolve({ filter: /locales\/index\.js$/ }, (args) =>
-          args.importer.includes('/zod/') ? { path: 'zod-locales', namespace: 'stub' } : undefined,
-        );
-        b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export {};', loader: 'js' }));
+        b.onResolve({ filter: /^(hono|zod|postgres)(\/.*)?$/ }, (args) => {
+          const [, pkg, sub = ''] = /^(hono|zod|postgres)(\/.*)?$/.exec(args.path);
+          return { path: `npm:${pkg}@${NPM[pkg]}${sub}`, external: true };
+        });
         b.onResolve({ filter: /^node:/ }, (args) => {
           throw new Error(`${args.importer} imports ${args.path}: the edge build must use Web APIs only`);
         });
