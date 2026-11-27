@@ -160,6 +160,7 @@ export function Checkout() {
         </details>
 
         <form
+          id="checkout"
           noValidate
           onSubmit={(ev) => {
             ev.preventDefault();
@@ -301,13 +302,10 @@ export function Checkout() {
               {problem}
             </div>
           )}
-          <button type="submit" class="visually-hidden" tabIndex={-1}>
-            {t('submit')}
-          </button>
         </form>
       </div>
       <TotalBar always>
-        <button type="button" class="btn btn-primary" disabled={sending} onClick={() => void submit()}>
+        <button type="submit" form="checkout" class="btn btn-primary" disabled={sending}>
           {sending ? (
             <>
               <span class="spinner" aria-hidden="true" /> {t('sending')}
