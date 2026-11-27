@@ -1,12 +1,7 @@
 import { z } from 'zod';
+import { ICONS, UNITS } from './constants';
 
-/** Icons the owner can pick for a category; drawn in src/web/icons.tsx. */
-export const ICONS = ['carpet', 'sofa', 'corner_sofa', 'armchair', 'chair', 'mattress', 'pillow', 'curtain', 'car', 'stroller', 'other'] as const;
-export type IconKey = (typeof ICONS)[number];
-
-/** How a service is measured: square metres (length × width), pieces, or seats. */
-export const UNITS = ['m2', 'piece', 'seat'] as const;
-export type Unit = (typeof UNITS)[number];
+export { ICONS, type IconKey, UNITS, type Unit } from './constants';
 
 const id = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,39}$/, 'id: латиница, цифры, - и _');
 const text = (max: number) => z.string().trim().min(1).max(max);

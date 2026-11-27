@@ -1,4 +1,6 @@
 import { Hono } from 'hono';
+import { z } from 'zod';
+import ru from 'zod/v4/locales/ru.js';
 import { migrate, type Sql } from './db';
 import { notifyNewOrder } from './notify';
 import { adminRoutes } from './routes/admin';
@@ -16,6 +18,9 @@ export interface Deps {
 }
 
 export type AppEnv = { Variables: { adminId: number } };
+
+// Validation messages the owner may see in the price editor are in Russian.
+z.config(ru());
 
 export function createApp(deps: Deps) {
   const sql = deps.sql;

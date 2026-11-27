@@ -7,8 +7,7 @@ export const MAX_PHOTO_BYTES = 900 * 1024;
 export const KZ_OFFSET_MS = 5 * 3600_000;
 export const DATE_AHEAD_DAYS = 60;
 
-export const ORDER_STATUSES = ['new', 'confirmed', 'done', 'cancelled'] as const;
-export type OrderStatus = (typeof ORDER_STATUSES)[number];
+export { ORDER_STATUSES, type OrderStatus } from './constants';
 
 const ref = z.string().min(1).max(40);
 

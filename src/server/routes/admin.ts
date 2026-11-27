@@ -34,7 +34,7 @@ const orderColumns = (sql: Sql) => sql`
   created_at as "createdAt", updated_at as "updatedAt"`;
 
 function summarize(lines: QuoteLine[]) {
-  return lines.map((l) => ({ name: l.name, unit: l.unit, qty: l.qty, length: l.length, width: l.width }));
+  return lines.map((l) => ({ categoryName: l.categoryName, name: l.name, unit: l.unit, qty: l.qty, length: l.length, width: l.width }));
 }
 
 /** Start of the Kazakhstan calendar day `daysBack` days ago, as an instant. */
