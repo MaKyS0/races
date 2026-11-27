@@ -1,5 +1,7 @@
 import { Hono } from 'hono';
 import { migrate, type Sql } from './db';
+import { adminRoutes } from './routes/admin';
+import { assetRoutes } from './routes/assets';
 import { publicRoutes } from './routes/public';
 
 export interface Deps {
@@ -39,5 +41,7 @@ export function createApp(deps: Deps) {
   app.notFound((c) => c.json({ error: 'not_found' }, 404));
 
   app.route('/', publicRoutes({ sql, now, onOrderCreated }));
+  app.route('/', assetRoutes({ sql }));
+  app.route('/admin', adminRoutes({ sql, now }));
   return app;
 }
