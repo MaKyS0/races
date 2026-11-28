@@ -12,6 +12,7 @@ import { DEFAULT_LIMITS, type IpSource, type Limits } from './ratelimit';
 import { adminRoutes } from './routes/admin';
 import { assetRoutes } from './routes/assets';
 import { publicRoutes } from './routes/public';
+import { lastResetPoint, resetIfDue } from './showroom';
 
 export interface Deps {
   sql: Sql;
@@ -25,9 +26,11 @@ export interface Deps {
   ipSource?: IpSource;
   /** Overrides for request limits (tests use small ones). */
   limits?: Partial<Limits>;
+  /** A showroom for prospective buyers: demo cabinet without a password, data back to the sample every night. */
+  showroom?: boolean;
 }
 
-export type AppEnv = { Variables: { adminId: number; sessionHash: string } };
+export type AppEnv = { Variables: { adminId: number; sessionHash: string; demo: boolean } };
 
 // Validation messages the owner may see in the price editor are in Russian.
 z.config(ru());
@@ -56,6 +59,7 @@ export function createApp(deps: Deps) {
   const onOrderCreated = deps.onOrderCreated ?? ((id: number) => defer(notifyNewOrder({ sql, fetch: fetchImpl }, id)));
   const limits: Limits = { ...DEFAULT_LIMITS, ...deps.limits };
   const ipSource = deps.ipSource ?? 'proxy';
+  const showroom = deps.showroom ?? false;
 
   let ready: Promise<void> | null = null;
   const app = new Hono<AppEnv>().basePath('/api');
@@ -94,6 +98,19 @@ export function createApp(deps: Deps) {
     await next();
   });
 
+  if (showroom) {
+    // The nightly reset runs on the first request after 04:00 (no scheduler needed on serverless).
+    let nextCheck = 0;
+    app.use('*', async (_c, next) => {
+      const t = now();
+      if (t.getTime() >= nextCheck) {
+        await resetIfDue(sql, t);
+        nextCheck = lastResetPoint(t).getTime() + 86_400_000;
+      }
+      await next();
+    });
+  }
+
   app.onError((err, c) => {
     if (err instanceof HTTPException) {
       return c.json({ error: err.status === 403 ? 'forbidden' : err.status === 413 ? 'too_large' : 'bad_request' }, err.status);
@@ -106,6 +123,6 @@ export function createApp(deps: Deps) {
 
   app.route('/', publicRoutes({ sql, now, onOrderCreated, limits, ipSource }));
   app.route('/', assetRoutes({ sql }));
-  app.route('/admin', adminRoutes({ sql, now, fetch: fetchImpl, limits, ipSource }));
+  app.route('/admin', adminRoutes({ sql, now, fetch: fetchImpl, limits, ipSource, showroom }));
   return app;
 }

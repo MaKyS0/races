@@ -22,6 +22,7 @@ import { decodeImage, readJson } from '../http';
 import { clear, clientIp, hit, type IpSource, LOGIN_WINDOW_SECONDS, type Limits, reached } from '../ratelimit';
 import { getVapid, pushToAll, saveSiteUrl } from '../push';
 import { getCatalog, getCompany, setKv } from '../repo';
+import { demoAdminId, resetNow } from '../showroom';
 import { connectBot, getTelegram, linkChats, sendToChats, TelegramError } from '../telegram';
 import { base32Decode, base32Encode, otpauthUri, verifyTotp } from '../totp';
 
@@ -29,6 +30,27 @@ const loginSchema = z.object({ email: z.string().max(200), password: z.string().
 /** Turning two-step sign-in on or off: the password plus a code from the authenticator app. */
 const confirmSchema = z.object({ password: z.string().max(200), code: z.string().max(20) });
 const unsubscribeSchema = z.object({ endpoint: z.string().max(2000) });
+
+/**
+ * What the showroom's demo cabinet may do: look after orders, prices, company details and the logo. Everything
+ * else (the owner's password, 2FA, devices, push, Telegram) is refused, including endpoints added later.
+ */
+const DEMO_ALLOWED = new Set([
+  'GET /me',
+  'POST /logout',
+  'GET /orders',
+  'GET /orders/:id',
+  'PATCH /orders/:id',
+  'GET /orders/:id/photos/:id',
+  'GET /stats',
+  'GET /config',
+  'PUT /catalog',
+  'PUT /company',
+  'POST /logo',
+  'DELETE /logo',
+  'POST /demo/reset',
+]);
+const NO_TELEGRAM = { connected: false, botUsername: null, chats: [], linkUrl: null };
 const passwordSchema = z.object({ current: z.string().max(200), next: z.string().min(8).max(200) });
 const patchSchema = z
   .object({ status: z.enum(ORDER_STATUSES).optional(), adminNote: z.string().max(2000).optional() })
@@ -63,9 +85,10 @@ interface AdminDeps {
   fetch: typeof fetch;
   limits: Limits;
   ipSource: IpSource;
+  showroom: boolean;
 }
 
-export function adminRoutes({ sql, now, fetch: fetchImpl, limits, ipSource }: AdminDeps) {
+export function adminRoutes({ sql, now, fetch: fetchImpl, limits, ipSource, showroom }: AdminDeps) {
   const r = new Hono<AppEnv>();
 
   // Wrong passwords and codes for one account, from any address. Reaching the limit makes the account wait
@@ -94,9 +117,10 @@ export function adminRoutes({ sql, now, fetch: fetchImpl, limits, ipSource }: Ad
     if (!(await hit(sql, `login:${ip}`, limits.loginPerIp, LOGIN_WINDOW_SECONDS))) return c.json({ error: 'rate_limited' }, 429);
     if (await locked(email)) return c.json({ error: 'rate_limited' }, 429);
 
-    const [admin] = await sql`select id, password_hash, totp_secret from app.admins where email = ${email}`;
+    const [admin] = await sql`select id, password_hash, totp_secret, is_demo from app.admins where email = ${email}`;
     const passwordOk = admin ? await verifyPassword(password, admin.password_hash as string) : await verifyAgainstNothing(password);
-    if (!admin || !passwordOk) {
+    // The demo account has no password: it signs in only through the showroom's demo entrance.
+    if (!admin || admin.is_demo || !passwordOk) {
       await failed(email);
       return c.json({ error: 'bad_credentials' }, 401);
     }
@@ -116,7 +140,26 @@ export function adminRoutes({ sql, now, fetch: fetchImpl, limits, ipSource }: Ad
     return c.json({ ok: true });
   });
 
+  // Showroom: the demo cabinet opens without a password. Elsewhere these answer "no".
+  r.get('/demo', (c) => c.json({ available: showroom }));
+
+  r.post('/demo-login', async (c) => {
+    if (!showroom) return c.json({ error: 'not_found' }, 404);
+    const ip = clientIp(ipSource, (n) => c.req.header(n));
+    const allowed = (await hit(sql, `demo-login:${ip}`, limits.demoLoginsPerIp, 3600)) && (await hit(sql, 'demo-login-all', limits.demoLoginsPerHour, 3600));
+    if (!allowed) return c.json({ error: 'rate_limited' }, 429);
+    await startSession(c, sql, await demoAdminId(sql), 1);
+    return c.json({ ok: true });
+  });
+
   r.use('*', requireAdmin(sql));
+
+  r.use('*', async (c, next) => {
+    if (!c.var.demo) return next();
+    const method = c.req.method === 'HEAD' ? 'GET' : c.req.method;
+    const route = `${method} ${c.req.path.replace(/^\/api\/admin/, '').replace(/\/\d+(?=\/|$)/g, '/:id')}`;
+    return DEMO_ALLOWED.has(route) ? next() : c.json({ error: 'demo' }, 403);
+  });
 
   r.post('/logout', async (c) => {
     await endSession(c, sql);
@@ -124,8 +167,8 @@ export function adminRoutes({ sql, now, fetch: fetchImpl, limits, ipSource }: Ad
   });
 
   r.get('/me', async (c) => {
-    const [admin] = await sql`select email, totp_secret is not null as totp from app.admins where id = ${c.var.adminId}`;
-    return c.json({ email: admin.email, totp: admin.totp });
+    const [admin] = await sql`select email, totp_secret is not null as totp, is_demo as demo from app.admins where id = ${c.var.adminId}`;
+    return c.json({ email: admin.email, totp: admin.totp, demo: admin.demo, showroom });
   });
 
   r.post('/password', async (c) => {
@@ -276,10 +319,18 @@ export function adminRoutes({ sql, now, fetch: fetchImpl, limits, ipSource }: Ad
 
   r.get('/config', async (c) => {
     const [catalog, company, tgState] = await Promise.all([getCatalog(sql), getCompany(sql), getTelegram(sql)]);
-    const telegram = tgState
-      ? { connected: tgState.chats.length > 0, botUsername: tgState.botUsername, chats: tgState.chats, linkUrl: `https://t.me/${tgState.botUsername}?start=${tgState.linkCode}` }
-      : { connected: false, botUsername: null, chats: [], linkUrl: null };
+    // The demo cabinet never sees the owner's bot, chats or link code (the code would let anyone add a chat).
+    const telegram =
+      tgState && !c.var.demo
+        ? { connected: tgState.chats.length > 0, botUsername: tgState.botUsername, chats: tgState.chats, linkUrl: `https://t.me/${tgState.botUsername}?start=${tgState.linkCode}` }
+        : NO_TELEGRAM;
     return c.json({ catalog, company, telegram });
+  });
+
+  r.post('/demo/reset', async (c) => {
+    if (!showroom) return c.json({ error: 'not_found' }, 404);
+    await resetNow(sql, now());
+    return c.json({ ok: true });
   });
 
   r.get('/push/key', async (c) => c.json({ publicKey: (await getVapid(sql)).publicKey }));

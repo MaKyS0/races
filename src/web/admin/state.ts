@@ -52,6 +52,10 @@ export interface Me {
   email: string;
   /** Two-step sign-in is on. */
   totp: boolean;
+  /** The showroom's demo cabinet: orders, prices and the logo only. */
+  demo: boolean;
+  /** This copy is a showroom for prospective buyers: its data goes back to the sample every night. */
+  showroom: boolean;
 }
 
 export const me = signal<Me | null | undefined>(undefined);

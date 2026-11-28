@@ -88,14 +88,14 @@ function isHttps(c: Context): boolean {
   return (proto ?? new URL(c.req.url).protocol.replace(':', '')) === 'https';
 }
 
-export async function startSession(c: Context, sql: Sql, adminId: number): Promise<void> {
+export async function startSession(c: Context, sql: Sql, adminId: number, days = SESSION_DAYS): Promise<void> {
   const token = b64url(crypto.getRandomValues(new Uint8Array(32)));
   await sql`delete from app.sessions where expires_at < now()`;
   await sql`
     insert into app.sessions (token_hash, admin_id, expires_at)
-    values (${await sha256Hex(token)}, ${adminId}, now() + make_interval(days => ${SESSION_DAYS}))`;
+    values (${await sha256Hex(token)}, ${adminId}, now() + make_interval(days => ${days}))`;
   // Strict: the cookie only ever rides on the cabinet's own fetch() calls, never on a link from elsewhere.
-  setCookie(c, COOKIE, token, { path: COOKIE_PATH, httpOnly: true, sameSite: 'Strict', secure: isHttps(c), maxAge: SESSION_DAYS * 86400 });
+  setCookie(c, COOKIE, token, { path: COOKIE_PATH, httpOnly: true, sameSite: 'Strict', secure: isHttps(c), maxAge: days * 86400 });
 }
 
 export async function endSession(c: Context, sql: Sql): Promise<void> {
@@ -120,16 +120,19 @@ export async function revokeOtherSessions(sql: Sql, adminId: number, keepHash: s
   return rows.length;
 }
 
-/** 401 unless the request carries a live session; sets c.var.adminId and c.var.sessionHash. */
+/** 401 unless the request carries a live session; sets c.var.adminId, c.var.sessionHash and c.var.demo. */
 export function requireAdmin(sql: Sql): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const token = getCookie(c, COOKIE);
     if (!token || token.length > 100) return c.json({ error: 'unauthorized' }, 401);
     const hash = await sha256Hex(token);
-    const rows = await sql`select admin_id from app.sessions where token_hash = ${hash} and expires_at > now()`;
+    const rows = await sql`
+      select s.admin_id, a.is_demo from app.sessions s join app.admins a on a.id = s.admin_id
+      where s.token_hash = ${hash} and s.expires_at > now()`;
     if (rows.length === 0) return c.json({ error: 'unauthorized' }, 401);
     c.set('adminId', rows[0].admin_id as number);
     c.set('sessionHash', hash);
+    c.set('demo', rows[0].is_demo === true);
     c.header('Cache-Control', 'no-store');
     await next();
   };

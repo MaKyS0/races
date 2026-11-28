@@ -207,7 +207,9 @@ describe('client address', () => {
 
 describe('access to the cabinet and to orders', () => {
   it('refuses every cabinet endpoint without a valid session', async () => {
-    const routes = app.routes.filter((r) => r.path.startsWith('/api/admin/') && r.method !== 'ALL' && r.path !== '/api/admin/login');
+    // Sign-in and the showroom's demo entrance are open on purpose (tests/showroom.test.ts covers the demo).
+    const open = ['/api/admin/login', '/api/admin/demo', '/api/admin/demo-login'];
+    const routes = app.routes.filter((r) => r.path.startsWith('/api/admin/') && r.method !== 'ALL' && !open.includes(r.path));
     expect(routes.length).toBeGreaterThanOrEqual(25);
     for (const r of routes) {
       const path = r.path.replace(/:\w+(\{[^}]*\})?/g, '1');
@@ -304,14 +306,14 @@ describe('two-step sign-in (TOTP)', () => {
     const key = base32Decode(secret);
 
     // Not on until confirmed with a code.
-    expect(await (await timed.request('/api/admin/me', get(cookie))).json()).toEqual({ email: OWNER.email, totp: false });
+    expect(await (await timed.request('/api/admin/me', get(cookie))).json()).toEqual({ email: OWNER.email, totp: false, demo: false, showroom: false });
     expect((await login(OWNER, timed)).status).toBe(200);
 
     const enable = (body: Record<string, unknown>) => timed.request('/api/admin/2fa/enable', send('POST', body, cookie));
     expect((await enable({ password: OWNER.password, code: await wrongCode(key, clock) })).status).toBe(400);
     expect((await enable({ password: 'wrong', code: await totp(key, clock) })).status).toBe(403);
     expect((await enable({ password: OWNER.password, code: await totp(key, clock) })).status).toBe(200);
-    expect(await (await timed.request('/api/admin/me', get(cookie))).json()).toEqual({ email: OWNER.email, totp: true });
+    expect(await (await timed.request('/api/admin/me', get(cookie))).json()).toEqual({ email: OWNER.email, totp: true, demo: false, showroom: false });
     clock += 30_000;
 
     const noCode = await login(OWNER, timed);
@@ -356,7 +358,7 @@ describe('two-step sign-in (TOTP)', () => {
     expect((await off({ password: OWNER.password, code: await wrongCode(key, clock) })).status).toBe(400);
     expect((await off({ password: 'wrong', code: await totp(key, clock) })).status).toBe(403);
     expect((await off({ password: OWNER.password, code: await totp(key, clock) })).status).toBe(200);
-    expect(await (await timed.request('/api/admin/me', get(cookie))).json()).toEqual({ email: OWNER.email, totp: false });
+    expect(await (await timed.request('/api/admin/me', get(cookie))).json()).toEqual({ email: OWNER.email, totp: false, demo: false, showroom: false });
     expect((await login(OWNER, timed)).status).toBe(200);
   });
 

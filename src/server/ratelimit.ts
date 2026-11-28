@@ -11,9 +11,20 @@ export interface Limits {
   ordersPerPhone: number;
   /** New orders from everyone together per hour: the ceiling for a flood from rotating addresses. */
   ordersPerHour: number;
+  /** Showroom only: demo cabinet sign-ins from one address per hour, and from everyone together. */
+  demoLoginsPerIp: number;
+  demoLoginsPerHour: number;
 }
 
-export const DEFAULT_LIMITS: Limits = { loginPerIp: 10, loginFailures: 10, ordersPerIp: 10, ordersPerPhone: 5, ordersPerHour: 120 };
+export const DEFAULT_LIMITS: Limits = {
+  loginPerIp: 10,
+  loginFailures: 10,
+  ordersPerIp: 10,
+  ordersPerPhone: 5,
+  ordersPerHour: 120,
+  demoLoginsPerIp: 30,
+  demoLoginsPerHour: 300,
+};
 
 /** Sign-in counters (per address and per account) use 15-minute windows. */
 export const LOGIN_WINDOW_SECONDS = 900;

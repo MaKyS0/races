@@ -680,3 +680,35 @@ body.admin {
   word-spacing: 0.2em;
   user-select: all;
 }
+
+/* Showroom ------------------------------------------------------------------------ */
+.demo-banner {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin-top: 16px;
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
+.demo-banner svg {
+  flex: none;
+  margin-top: 1px;
+  color: var(--accent);
+}
+
+.demo-entrance .or {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+
+.demo-entrance .or::before,
+.demo-entrance .or::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}

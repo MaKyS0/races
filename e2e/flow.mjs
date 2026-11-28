@@ -3,6 +3,7 @@
 // turns on two-step sign-in and signs in again with a code from the "authenticator app".
 //
 //   node e2e/flow.mjs                      starts the built server (dist/, dist-server/) on a throwaway database
+//   E2E_SHOWROOM=1 node e2e/flow.mjs       the same as a showroom, plus the demo cabinet (entrance, limits, reset)
 //   BASE_URL=https://… ADMIN_EMAIL=… ADMIN_PASSWORD=… node e2e/flow.mjs     runs against a deployed copy
 //
 // Local mode needs TEST_DATABASE_URL (default postgres://postgres:postgres@localhost:5432/postgres) and `npm run build`.
@@ -21,6 +22,7 @@ const money = (n) => `${String(n).replace(/\B(?=(\d{3})+(?!\d))/g, NBSP)}${NBSP}
 let BASE = process.env.BASE_URL;
 let EMAIL = process.env.ADMIN_EMAIL ?? 'owner@example.kz';
 let PASSWORD = process.env.ADMIN_PASSWORD ?? 'e2e-password-123';
+const SHOWROOM = process.env.E2E_SHOWROOM === '1';
 const cleanup = [];
 
 function step(text) {
@@ -69,7 +71,15 @@ async function startLocal() {
   await admin.end();
   const port = 8800 + Math.floor(Math.random() * 100);
   const server = spawn(process.execPath, ['dist-server/node.js'], {
-    env: { ...process.env, DATABASE_URL: base.replace(/\/[^/]*$/, `/${name}`), PORT: String(port), STATIC_DIR: 'dist', ADMIN_EMAIL: EMAIL, ADMIN_PASSWORD: PASSWORD },
+    env: {
+      ...process.env,
+      DATABASE_URL: base.replace(/\/[^/]*$/, `/${name}`),
+      PORT: String(port),
+      STATIC_DIR: 'dist',
+      ADMIN_EMAIL: EMAIL,
+      ADMIN_PASSWORD: PASSWORD,
+      SHOWROOM: SHOWROOM ? '1' : '0',
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   server.stderr.on('data', (d) => process.stderr.write(d));
@@ -245,6 +255,54 @@ async function main() {
     await phone.getByRole('button', { name: 'Войти' }).click();
     await phone.getByRole('heading', { name: 'Заказы' }).waitFor({ timeout: 15000 });
     if (await phone.locator('#l-code').count()) throw new Error('still on the sign-in form');
+  }
+
+  if (local && SHOWROOM) {
+    const shot = async (page, name) => {
+      if (process.env.SHOTS_DIR) await page.screenshot({ path: `${process.env.SHOTS_DIR}/${name}.png`, fullPage: false });
+    };
+    step('a prospective buyer opens the demo cabinet from the sign-in page');
+    const buyer = await watchedPage(browser, 'demo', pageErrors);
+    await buyer.goto(`${BASE}/admin/`);
+    await buyer.getByRole('button', { name: 'Открыть демо-кабинет' }).waitFor();
+    await shot(buyer, 'demo-login');
+    await buyer.getByRole('button', { name: 'Открыть демо-кабинет' }).click();
+    await buyer.locator('.demo-banner').waitFor();
+    await shot(buyer, 'demo-orders');
+
+    step('the direct link /admin/#demo opens it too, without a password');
+    const direct = await watchedPage(browser, 'demo link', pageErrors);
+    await direct.goto(`${BASE}/admin/#demo`);
+    await direct.locator('.demo-banner').waitFor();
+    if ((await direct.evaluate(() => location.hash)) !== '#/orders') throw new Error('the #demo link was not cleared');
+
+    step('the demo cabinet changes prices but not the owner account or notifications');
+    await buyer.goto(`${BASE}/admin/#/prices`);
+    await buyer.locator('.ed-card input').first().waitFor();
+    const firstPrice = buyer.locator('.ed-card input[inputmode="numeric"]').first();
+    await firstPrice.fill('999');
+    await buyer.getByRole('button', { name: 'Сохранить' }).click();
+    await buyer.getByText('Цены сохранены.').waitFor();
+    await buyer.goto(`${BASE}/admin/#/settings`);
+    await buyer.getByRole('heading', { name: 'Демо-данные' }).waitFor();
+    if (await buyer.locator('#pw-cur').count()) throw new Error('the demo cabinet shows the password change');
+    if (await buyer.locator('#twofa').count()) throw new Error('the demo cabinet shows two-step sign-in');
+    if ((await buyer.getByText('В демо-кабинете это не настраивается').count()) !== 2) throw new Error('push and Telegram are not marked as unavailable');
+    const refused = await buyer.evaluate(() =>
+      fetch('/api/admin/password', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ current: 'x', next: 'yyyyyyyy' }) }).then((r) => r.status),
+    );
+    if (refused !== 403) throw new Error(`the demo cabinet could reach the password change (${refused})`);
+    await buyer.getByRole('heading', { name: 'Демо-данные' }).scrollIntoViewIfNeeded();
+    await shot(buyer, 'demo-settings');
+
+    step('"back to the sample" wipes the demo orders and prices');
+    buyer.once('dialog', (d) => d.accept());
+    await buyer.getByRole('button', { name: 'Вернуть к образцу сейчас' }).click();
+    await buyer.getByText('Готово: демо как новое.').waitFor();
+    const left = await buyer.evaluate(() => fetch('/api/admin/orders').then((r) => r.json()));
+    if (left.orders.length !== 0) throw new Error(`orders left after the reset: ${left.orders.length}`);
+    const sample = await buyer.evaluate(() => fetch('/api/catalog').then((r) => r.json()));
+    if (JSON.stringify(sample.catalog).includes('999')) throw new Error('the demo price change survived the reset');
   }
 
   if (pageErrors.length) throw new Error(`page errors:\n${pageErrors.join('\n')}`);

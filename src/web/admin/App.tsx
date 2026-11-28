@@ -1,4 +1,4 @@
-import { ClipboardList, Settings as SettingsIcon, ShieldAlert, Tags } from 'lucide-preact';
+import { ClipboardList, Eye, Settings as SettingsIcon, ShieldAlert, Tags } from 'lucide-preact';
 import { useEffect, useState } from 'preact/hooks';
 import { applyAccent } from '../accent';
 import { ApiError, api } from '../api';
@@ -38,6 +38,51 @@ function loginError(err: unknown): string {
   if (err.body.error === 'bad_code') return 'Код не подошёл. Введите свежий код из приложения.';
   if (err.status === 401) return 'Неверная почта или пароль';
   return 'Не получилось войти. Попробуйте ещё раз.';
+}
+
+/** Opens the showroom's demo cabinet; the link /admin/#demo does it straight away. */
+function DemoEntrance() {
+  const [available, setAvailable] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function enter() {
+    setBusy(true);
+    setError(null);
+    try {
+      await api('POST', '/admin/demo-login', {});
+      if (location.hash === '#demo') history.replaceState(null, '', '#/orders');
+      await loadMe();
+    } catch (err) {
+      setError(err instanceof ApiError && err.status === 429 ? 'Слишком много входов в демо. Попробуйте через час.' : 'Не получилось открыть демо. Попробуйте ещё раз.');
+      setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    void api<{ available: boolean }>('GET', '/admin/demo')
+      .then((r) => {
+        setAvailable(r.available);
+        if (r.available && location.hash === '#demo') void enter();
+      })
+      .catch(() => setAvailable(false));
+  }, []);
+
+  if (!available) return null;
+  return (
+    <div class="stack demo-entrance" style="--gap:10px">
+      <div class="or">или</div>
+      <button type="button" class="btn btn-ghost btn-block" disabled={busy} onClick={() => void enter()}>
+        <Eye size={18} /> {busy ? 'Открываем…' : 'Открыть демо-кабинет'}
+      </button>
+      <p class="tiny muted">Без пароля. Можно менять цены, заказы и логотип: каждую ночь всё возвращается к образцу.</p>
+      {error && (
+        <div class="notice error" role="alert">
+          {error}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function Login() {
@@ -98,6 +143,7 @@ function Login() {
       <button type="submit" class="btn btn-primary btn-block" disabled={busy}>
         {busy ? 'Входим…' : 'Войти'}
       </button>
+      <DemoEntrance />
     </form>
   );
 }
@@ -152,7 +198,18 @@ export function AdminApp() {
         </div>
       </header>
       <main>
-        {!me.value.totp && route.name !== 'settings' && (
+        {me.value.demo && (
+          <div class="col">
+            <div class="notice demo-banner" role="note">
+              <Eye size={20} aria-hidden="true" />
+              <span>
+                <b>Демо-кабинет.</b> Меняйте цены, статусы заказов и логотип, оформите заказ на сайте и посмотрите, как он приходит.
+                Каждую ночь всё возвращается к образцу.
+              </span>
+            </div>
+          </div>
+        )}
+        {!me.value.totp && !me.value.demo && route.name !== 'settings' && (
           <div class="col">
             <a class="notice warn twofa-banner" href="#/settings/2fa">
               <ShieldAlert size={20} aria-hidden="true" />

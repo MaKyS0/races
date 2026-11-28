@@ -74,7 +74,7 @@ describe('session', () => {
     expect((await app.request('/api/admin/me', as('sid=forged'))).status).toBe(401);
     const cookie = await session();
     const me = await app.request('/api/admin/me', as(cookie));
-    expect(await me.json()).toEqual({ email: 'owner@example.kz', totp: false });
+    expect(await me.json()).toEqual({ email: 'owner@example.kz', totp: false, demo: false, showroom: false });
   });
 
   it('expires sessions after their time', async () => {

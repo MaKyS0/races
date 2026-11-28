@@ -34,7 +34,10 @@ const root = new Hono();
 // CSP, no framing and friends on every page; API answers keep their own stricter policy.
 root.use('*', pageHeaders());
 // Caddy in front of us puts the client address last in X-Forwarded-For.
-root.route('/', createApp({ sql, ipSource: 'proxy' }));
+// SHOWROOM=1 only on a copy for showing to buyers: demo cabinet, data back to the sample every night.
+const showroom = env.SHOWROOM === '1';
+if (showroom) console.log('showroom: demo cabinet on, prices, company, logo and orders reset every night at 04:00 (UTC+5)');
+root.route('/', createApp({ sql, ipSource: 'proxy', showroom }));
 
 const noCache = (_path: string, c: { header: (k: string, v: string) => void }) => c.header('Cache-Control', 'no-cache');
 root.use('/assets/*', serveStatic({ root: dist, onFound: (_p, c) => c.header('Cache-Control', 'public, max-age=31536000, immutable') }));

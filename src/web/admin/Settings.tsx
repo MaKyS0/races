@@ -1,4 +1,4 @@
-import { Bell, Copy, Download, KeyRound, LogOut, Send, ShieldCheck } from 'lucide-preact';
+import { Bell, Copy, Download, KeyRound, LogOut, RotateCcw, Send, ShieldCheck } from 'lucide-preact';
 import qrcode from 'qrcode-generator';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { Company } from '../../shared/catalog';
@@ -6,7 +6,7 @@ import { formatPhone, normalizePhone } from '../../shared/format';
 import { applyAccent } from '../accent';
 import { ApiError, api } from '../api';
 import { Field } from '../components/ui';
-import { config, me, onAuthError, type TelegramInfo } from './state';
+import { config, loadConfig, loadOrders, me, onAuthError, type TelegramInfo } from './state';
 
 const SWATCHES = ['#0B6E78', '#2747D9', '#127C56', '#7A3E8E', '#C8553D', '#33414D'];
 
@@ -200,6 +200,8 @@ function urlBase64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(s, (ch) => ch.charCodeAt(0));
 }
 
+const DEMO_NOTE = 'В демо-кабинете это не настраивается: уведомления о заказах получает владелец.';
+
 function PushBlock() {
   const supported = typeof window !== 'undefined' && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
   const standalone = typeof window !== 'undefined' && (matchMedia('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true);
@@ -211,6 +213,8 @@ function PushBlock() {
     if (!supported) return;
     void navigator.serviceWorker.getRegistration('/').then(async (reg) => setOn(Boolean(await reg?.pushManager.getSubscription())));
   }, []);
+
+  if (me.value?.demo) return <p class="small muted">{DEMO_NOTE}</p>;
 
   if (!supported) {
     return <p class="small muted">{ios && !standalone ? 'На iPhone сначала добавьте кабинет на экран «Домой» (Поделиться, затем «На экран Домой») и откройте его оттуда.' : 'Этот браузер не умеет показывать уведомления. Подключите Telegram ниже.'}</p>;
@@ -276,6 +280,7 @@ function TelegramBlock() {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   if (!cfg) return null;
+  if (me.value?.demo) return <p class="small muted">{DEMO_NOTE}</p>;
   const tg = cfg.telegram;
   const setTg = (next: TelegramInfo) => (config.value = { ...cfg, telegram: next });
 
@@ -559,6 +564,42 @@ function TwoFactorBlock() {
   );
 }
 
+/** Showroom only: put the demo back to the sample now (it also happens every night at 04:00). */
+function ShowroomBlock() {
+  const [state, setState] = useState<'idle' | 'busy' | 'done' | 'error'>('idle');
+  async function reset() {
+    if (!confirm('Вернуть демо к образцу? Заказы, изменения цен, компании и логотип удалятся.')) return;
+    setState('busy');
+    try {
+      await api('POST', '/admin/demo/reset', {});
+      await Promise.all([loadConfig(), loadOrders()]);
+      setState('done');
+    } catch (e) {
+      if (!onAuthError(e)) setState('error');
+    }
+  }
+  return (
+    <div class="stack" style="--gap:12px">
+      <p class="small">Это витрина для показа. Каждую ночь в 04:00 заказы, цены, данные компании и логотип возвращаются к образцу.</p>
+      <div class="actions" style="margin-top:0">
+        <button type="button" class="btn btn-ghost btn-small" disabled={state === 'busy'} onClick={() => void reset()}>
+          <RotateCcw size={16} /> Вернуть к образцу сейчас
+        </button>
+      </div>
+      {state === 'done' && (
+        <p class="small" style="color:var(--ok)" role="status">
+          Готово: демо как новое.
+        </p>
+      )}
+      {state === 'error' && (
+        <p class="small" style="color:var(--danger)" role="alert">
+          Не получилось. Попробуйте ещё раз.
+        </p>
+      )}
+    </div>
+  );
+}
+
 function LinkBlock() {
   const url = `${location.origin}/`;
   const src = useMemo(() => qrDataUrl(url), [url]);
@@ -593,6 +634,11 @@ function LinkBlock() {
   );
 }
 
+const logout = () =>
+  void api('POST', '/admin/logout')
+    .catch(() => undefined)
+    .then(() => (me.value = null));
+
 function AccountBlock() {
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
@@ -620,6 +666,18 @@ function AccountBlock() {
       if (!onAuthError(e)) setMsg({ ok: false, text: 'Не получилось. Попробуйте ещё раз.' });
     }
   }
+  if (me.value?.demo) {
+    return (
+      <div class="stack" style="--gap:12px">
+        <p class="small">Вы в демо-кабинете. Пароль и вход владельца здесь не меняются.</p>
+        <div class="actions" style="margin-top:0">
+          <button type="button" class="btn btn-ghost btn-small" onClick={logout}>
+            <LogOut size={16} /> Выйти из демо
+          </button>
+        </div>
+      </div>
+    );
+  }
   return (
     <div class="stack" style="--gap:12px">
       <p class="small">Вы вошли как {me.value?.email}</p>
@@ -639,15 +697,7 @@ function AccountBlock() {
         <button type="button" class="btn btn-ghost btn-small" onClick={() => void signOutOthers()}>
           Выйти на других устройствах
         </button>
-        <button
-          type="button"
-          class="btn btn-ghost btn-small"
-          onClick={() =>
-            void api('POST', '/admin/logout')
-              .catch(() => undefined)
-              .then(() => (me.value = null))
-          }
-        >
+        <button type="button" class="btn btn-ghost btn-small" onClick={logout}>
           <LogOut size={16} /> Выйти
         </button>
       </div>
@@ -681,12 +731,19 @@ export function Settings() {
       <Section title="Логотип">
         <LogoForm />
       </Section>
+      {me.value?.showroom && (
+        <Section title="Демо-данные">
+          <ShowroomBlock />
+        </Section>
+      )}
       <Section title="Вход">
         <AccountBlock />
       </Section>
-      <Section title="Двухэтапный вход" id="twofa">
-        <TwoFactorBlock />
-      </Section>
+      {!me.value?.demo && (
+        <Section title="Двухэтапный вход" id="twofa">
+          <TwoFactorBlock />
+        </Section>
+      )}
     </div>
   );
 }

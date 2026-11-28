@@ -107,4 +107,9 @@ alter table app.admins
   add column totp_last_step bigint;
 `,
   },
+  {
+    // The showroom's demo account (see showroom.ts): no password, limited to orders, prices and the logo.
+    id: 3,
+    sql: `alter table app.admins add column is_demo boolean not null default false;`,
+  },
 ];
