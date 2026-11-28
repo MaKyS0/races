@@ -17,7 +17,7 @@ export interface Deps {
   onOrderCreated?: (orderId: number) => void;
 }
 
-export type AppEnv = { Variables: { adminId: number } };
+export type AppEnv = { Variables: { adminId: number; sessionHash: string } };
 
 // Validation messages the owner may see in the price editor are in Russian.
 z.config(ru());

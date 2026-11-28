@@ -97,6 +97,33 @@ describe('session', () => {
     expect((await login('owner@example.kz', 'correct horse 1', '10.3.3.3')).status).toBe(401);
     expect((await login('owner@example.kz', 'new password 2', '10.3.3.3')).status).toBe(200);
   });
+
+  it('signs out every other device when the password changes, but keeps this one', async () => {
+    const here = await session();
+    const phone = await session();
+    const res = await app.request('/api/admin/password', send('POST', { current: 'correct horse 1', next: 'new password 2' }, here));
+    expect(await res.json()).toEqual({ ok: true, signedOut: 1 });
+    expect((await app.request('/api/admin/me', as(here))).status).toBe(200);
+    expect((await app.request('/api/admin/me', as(phone))).status).toBe(401);
+  });
+
+  it('signs out other devices on request and leaves other owners alone', async () => {
+    await createAdmin(sql, 'manager@example.kz', 'manager pass 1');
+    const here = await session();
+    const tablet = await session();
+    const managerRes = await login('manager@example.kz', 'manager pass 1', '10.4.4.4');
+    const manager = (managerRes.headers.get('set-cookie') ?? '').split(';')[0];
+
+    const res = await app.request('/api/admin/sessions/revoke-others', send('POST', {}, here));
+    expect(await res.json()).toEqual({ signedOut: 1 });
+    expect((await app.request('/api/admin/me', as(here))).status).toBe(200);
+    expect((await app.request('/api/admin/me', as(tablet))).status).toBe(401);
+    expect((await app.request('/api/admin/me', as(manager))).status).toBe(200);
+  });
+
+  it('requires a session to sign out other devices', async () => {
+    expect((await app.request('/api/admin/sessions/revoke-others', json({}))).status).toBe(401);
+  });
 });
 
 describe('orders in the cabinet', () => {

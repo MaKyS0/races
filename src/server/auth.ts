@@ -71,14 +71,22 @@ export async function endSession(c: Context, sql: Sql): Promise<void> {
   deleteCookie(c, COOKIE, { path: COOKIE_PATH, secure: isHttps(c) });
 }
 
-/** 401 unless the request carries a live session; sets c.var.adminId. */
+/** Ends every session of this owner except the one with `keepHash`; returns how many were ended. */
+export async function revokeOtherSessions(sql: Sql, adminId: number, keepHash: string): Promise<number> {
+  const rows = await sql`delete from app.sessions where admin_id = ${adminId} and token_hash <> ${keepHash} returning 1`;
+  return rows.length;
+}
+
+/** 401 unless the request carries a live session; sets c.var.adminId and c.var.sessionHash. */
 export function requireAdmin(sql: Sql): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const token = getCookie(c, COOKIE);
     if (!token || token.length > 100) return c.json({ error: 'unauthorized' }, 401);
-    const rows = await sql`select admin_id from app.sessions where token_hash = ${await sha256Hex(token)} and expires_at > now()`;
+    const hash = await sha256Hex(token);
+    const rows = await sql`select admin_id from app.sessions where token_hash = ${hash} and expires_at > now()`;
     if (rows.length === 0) return c.json({ error: 'unauthorized' }, 401);
     c.set('adminId', rows[0].admin_id as number);
+    c.set('sessionHash', hash);
     c.header('Cache-Control', 'no-store');
     await next();
   };

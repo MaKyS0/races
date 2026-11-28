@@ -5,7 +5,7 @@ import { catalogSchema, companySchema } from '../../shared/catalog';
 import { issuesToFields, kzToday, ORDER_STATUSES } from '../../shared/order';
 import type { QuoteLine } from '../../shared/pricing';
 import type { AppEnv } from '../app';
-import { createAdmin, endSession, normalizeEmail, requireAdmin, startSession, verifyPassword } from '../auth';
+import { createAdmin, endSession, normalizeEmail, requireAdmin, revokeOtherSessions, startSession, verifyPassword } from '../auth';
 import type { Sql } from '../db';
 import { decodeImage, readJson } from '../http';
 import { clientIp, hit } from '../ratelimit';
@@ -75,7 +75,13 @@ export function adminRoutes({ sql, now, fetch: fetchImpl }: { sql: Sql; now: () 
     const [admin] = await sql`select email, password_hash from app.admins where id = ${c.var.adminId}`;
     if (!(await verifyPassword(parsed.data.current, admin.password_hash as string))) return c.json({ error: 'bad_credentials' }, 403);
     await createAdmin(sql, admin.email as string, parsed.data.next);
-    return c.json({ ok: true });
+    // A new password must lock out every device that signed in with the old one.
+    const signedOut = await revokeOtherSessions(sql, c.var.adminId, c.var.sessionHash);
+    return c.json({ ok: true, signedOut });
+  });
+
+  r.post('/sessions/revoke-others', async (c) => {
+    return c.json({ signedOut: await revokeOtherSessions(sql, c.var.adminId, c.var.sessionHash) });
   });
 
   r.get('/orders', async (c) => {

@@ -419,17 +419,27 @@ function AccountBlock() {
       return;
     }
     try {
-      await api('POST', '/admin/password', { current, next });
+      const r = await api<{ signedOut: number }>('POST', '/admin/password', { current, next });
       setCurrent('');
       setNext('');
-      setMsg({ ok: true, text: 'Пароль изменён' });
+      setMsg({ ok: true, text: r.signedOut > 0 ? `Пароль изменён. На других устройствах выполнен выход: ${r.signedOut}.` : 'Пароль изменён.' });
     } catch (e) {
       if (!onAuthError(e)) setMsg({ ok: false, text: e instanceof ApiError && e.status === 403 ? 'Текущий пароль не подходит' : 'Не получилось сменить пароль' });
+    }
+  }
+  async function signOutOthers() {
+    if (!confirm('Выйти из кабинета на всех других телефонах и компьютерах? Здесь вы останетесь.')) return;
+    try {
+      const r = await api<{ signedOut: number }>('POST', '/admin/sessions/revoke-others', {});
+      setMsg({ ok: true, text: r.signedOut > 0 ? `Выполнен выход на других устройствах: ${r.signedOut}.` : 'Других входов нет.' });
+    } catch (e) {
+      if (!onAuthError(e)) setMsg({ ok: false, text: 'Не получилось. Попробуйте ещё раз.' });
     }
   }
   return (
     <div class="stack" style="--gap:12px">
       <p class="small">Вы вошли как {me.value?.email}</p>
+      <p class="tiny muted">После смены пароля кабинет закроется на всех других устройствах, здесь вы останетесь.</p>
       <div class="ed-row">
         <Field label="Текущий пароль" htmlFor="pw-cur">
           <input id="pw-cur" class="input" type="password" autoComplete="current-password" value={current} onInput={(e) => setCurrent((e.target as HTMLInputElement).value)} />
@@ -441,6 +451,9 @@ function AccountBlock() {
       <div class="actions" style="margin-top:0">
         <button type="button" class="btn btn-ghost btn-small" onClick={() => void change()}>
           Сменить пароль
+        </button>
+        <button type="button" class="btn btn-ghost btn-small" onClick={() => void signOutOthers()}>
+          Выйти на других устройствах
         </button>
         <button
           type="button"
