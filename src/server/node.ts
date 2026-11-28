@@ -8,6 +8,7 @@ import { Hono } from 'hono';
 import { createApp } from './app';
 import { createAdmin } from './auth';
 import { createSql, migrate } from './db';
+import { pageHeaders } from './headers';
 
 const env = process.env;
 if (!env.DATABASE_URL) {
@@ -30,7 +31,10 @@ if (env.ADMIN_EMAIL && env.ADMIN_PASSWORD) {
 const dist = env.STATIC_DIR ?? './dist';
 const root = new Hono();
 
-root.route('/', createApp({ sql }));
+// CSP, no framing and friends on every page; API answers keep their own stricter policy.
+root.use('*', pageHeaders());
+// Caddy in front of us puts the client address last in X-Forwarded-For.
+root.route('/', createApp({ sql, ipSource: 'proxy' }));
 
 const noCache = (_path: string, c: { header: (k: string, v: string) => void }) => c.header('Cache-Control', 'no-cache');
 root.use('/assets/*', serveStatic({ root: dist, onFound: (_p, c) => c.header('Cache-Control', 'public, max-age=31536000, immutable') }));

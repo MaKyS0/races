@@ -1,19 +1,34 @@
 import { Hono } from 'hono';
-import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import { catalogSchema, companySchema } from '../../shared/catalog';
 import { issuesToFields, kzToday, ORDER_STATUSES } from '../../shared/order';
 import type { QuoteLine } from '../../shared/pricing';
 import type { AppEnv } from '../app';
-import { createAdmin, endSession, normalizeEmail, requireAdmin, revokeOtherSessions, startSession, verifyPassword } from '../auth';
+import {
+  createAdmin,
+  endSession,
+  hashPassword,
+  needsRehash,
+  normalizeEmail,
+  requireAdmin,
+  revokeOtherSessions,
+  startSession,
+  verifyAgainstNothing,
+  verifyPassword,
+} from '../auth';
 import type { Sql } from '../db';
+import { FILE_CSP } from '../headers';
 import { decodeImage, readJson } from '../http';
-import { clientIp, hit } from '../ratelimit';
+import { clear, clientIp, hit, type IpSource, LOGIN_WINDOW_SECONDS, type Limits, reached } from '../ratelimit';
 import { getVapid, pushToAll, saveSiteUrl } from '../push';
 import { getCatalog, getCompany, setKv } from '../repo';
 import { connectBot, getTelegram, linkChats, sendToChats, TelegramError } from '../telegram';
+import { base32Decode, base32Encode, otpauthUri, verifyTotp } from '../totp';
 
-const loginSchema = z.object({ email: z.string().max(200), password: z.string().max(200) });
+const loginSchema = z.object({ email: z.string().max(200), password: z.string().max(200), code: z.string().max(20).optional() });
+/** Turning two-step sign-in on or off: the password plus a code from the authenticator app. */
+const confirmSchema = z.object({ password: z.string().max(200), code: z.string().max(20) });
+const unsubscribeSchema = z.object({ endpoint: z.string().max(2000) });
 const passwordSchema = z.object({ current: z.string().max(200), next: z.string().min(8).max(200) });
 const patchSchema = z
   .object({ status: z.enum(ORDER_STATUSES).optional(), adminNote: z.string().max(2000).optional() })
@@ -42,16 +57,60 @@ function kzDayStart(now: Date, daysBack: number): Date {
   return new Date(`${kzToday(now, -daysBack)}T00:00:00+05:00`);
 }
 
-export function adminRoutes({ sql, now, fetch: fetchImpl }: { sql: Sql; now: () => Date; fetch: typeof fetch }) {
+interface AdminDeps {
+  sql: Sql;
+  now: () => Date;
+  fetch: typeof fetch;
+  limits: Limits;
+  ipSource: IpSource;
+}
+
+export function adminRoutes({ sql, now, fetch: fetchImpl, limits, ipSource }: AdminDeps) {
   const r = new Hono<AppEnv>();
+
+  // Wrong passwords and codes for one account, from any address. Reaching the limit makes the account wait
+  // out the window; a successful sign-in clears the count.
+  const failuresKey = (email: string) => `login-fail:${email}`;
+  const locked = (email: string) => reached(sql, failuresKey(email), limits.loginFailures, LOGIN_WINDOW_SECONDS);
+  const failed = (email: string) => hit(sql, failuresKey(email), limits.loginFailures, LOGIN_WINDOW_SECONDS);
+
+  /** Accepts a code once: its step must be later than the last step used. */
+  async function useCode(adminId: number, secret: string, code: string): Promise<boolean> {
+    const step = await verifyTotp(base32Decode(secret), code, now().getTime());
+    if (step === null) return false;
+    const rows = await sql`
+      update app.admins set totp_last_step = ${step}
+      where id = ${adminId} and (totp_last_step is null or totp_last_step < ${step})
+      returning id`;
+    return rows.length === 1;
+  }
 
   r.post('/login', async (c) => {
     const parsed = loginSchema.safeParse(await readJson(c));
     if (!parsed.success) return c.json({ error: 'validation' }, 400);
-    if (!(await hit(sql, `login:${clientIp((n) => c.req.header(n))}`, 10, 900))) return c.json({ error: 'rate_limited' }, 429);
-    const [admin] = await sql`select id, password_hash from app.admins where email = ${normalizeEmail(parsed.data.email)}`;
-    if (!admin || !(await verifyPassword(parsed.data.password, admin.password_hash as string))) {
+    const { password, code } = parsed.data;
+    const email = normalizeEmail(parsed.data.email);
+    const ip = clientIp(ipSource, (n) => c.req.header(n));
+    if (!(await hit(sql, `login:${ip}`, limits.loginPerIp, LOGIN_WINDOW_SECONDS))) return c.json({ error: 'rate_limited' }, 429);
+    if (await locked(email)) return c.json({ error: 'rate_limited' }, 429);
+
+    const [admin] = await sql`select id, password_hash, totp_secret from app.admins where email = ${email}`;
+    const passwordOk = admin ? await verifyPassword(password, admin.password_hash as string) : await verifyAgainstNothing(password);
+    if (!admin || !passwordOk) {
+      await failed(email);
       return c.json({ error: 'bad_credentials' }, 401);
+    }
+    if (admin.totp_secret) {
+      if (!code) return c.json({ error: 'totp_required' }, 401);
+      if (!(await useCode(admin.id as number, admin.totp_secret as string, code))) {
+        await failed(email);
+        return c.json({ error: 'bad_code' }, 401);
+      }
+    }
+    await clear(sql, failuresKey(email));
+    // Hashes from the old PBKDF2 scheme become Argon2id here, the only moment the password is known.
+    if (needsRehash(admin.password_hash as string)) {
+      await sql`update app.admins set password_hash = ${await hashPassword(password)} where id = ${admin.id as number}`;
     }
     await startSession(c, sql, admin.id as number);
     return c.json({ ok: true });
@@ -65,16 +124,22 @@ export function adminRoutes({ sql, now, fetch: fetchImpl }: { sql: Sql; now: () 
   });
 
   r.get('/me', async (c) => {
-    const [admin] = await sql`select email from app.admins where id = ${c.var.adminId}`;
-    return c.json({ email: admin.email });
+    const [admin] = await sql`select email, totp_secret is not null as totp from app.admins where id = ${c.var.adminId}`;
+    return c.json({ email: admin.email, totp: admin.totp });
   });
 
   r.post('/password', async (c) => {
     const parsed = passwordSchema.safeParse(await readJson(c));
     if (!parsed.success) return c.json({ error: 'validation', fields: issuesToFields(parsed.error.issues) }, 400);
     const [admin] = await sql`select email, password_hash from app.admins where id = ${c.var.adminId}`;
-    if (!(await verifyPassword(parsed.data.current, admin.password_hash as string))) return c.json({ error: 'bad_credentials' }, 403);
-    await createAdmin(sql, admin.email as string, parsed.data.next);
+    const email = admin.email as string;
+    // Counted like sign-in failures, so a stolen session cannot be used to guess the password.
+    if (await locked(email)) return c.json({ error: 'rate_limited' }, 429);
+    if (!(await verifyPassword(parsed.data.current, admin.password_hash as string))) {
+      await failed(email);
+      return c.json({ error: 'bad_credentials' }, 403);
+    }
+    await createAdmin(sql, email, parsed.data.next);
     // A new password must lock out every device that signed in with the old one.
     const signedOut = await revokeOtherSessions(sql, c.var.adminId, c.var.sessionHash);
     return c.json({ ok: true, signedOut });
@@ -82,6 +147,61 @@ export function adminRoutes({ sql, now, fetch: fetchImpl }: { sql: Sql; now: () 
 
   r.post('/sessions/revoke-others', async (c) => {
     return c.json({ signedOut: await revokeOtherSessions(sql, c.var.adminId, c.var.sessionHash) });
+  });
+
+  // Two-step sign-in (TOTP). Setup makes a secret that waits for its first code; enable needs the password
+  // and that code; disable needs the password and a fresh code. The secret is shown only during setup.
+  r.post('/2fa/setup', async (c) => {
+    const [admin] = await sql`select email, totp_secret from app.admins where id = ${c.var.adminId}`;
+    if (admin.totp_secret) return c.json({ error: 'already_enabled' }, 409);
+    const secret = base32Encode(crypto.getRandomValues(new Uint8Array(20)));
+    await sql`update app.admins set totp_pending = ${secret} where id = ${c.var.adminId}`;
+    const company = await getCompany(sql);
+    return c.json({ secret, uri: otpauthUri(company.name, admin.email as string, secret) });
+  });
+
+  r.post('/2fa/enable', async (c) => {
+    const parsed = confirmSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'validation' }, 400);
+    const [admin] = await sql`select email, password_hash, totp_secret, totp_pending from app.admins where id = ${c.var.adminId}`;
+    const email = admin.email as string;
+    if (admin.totp_secret) return c.json({ error: 'already_enabled' }, 409);
+    if (!admin.totp_pending) return c.json({ error: 'no_setup' }, 400);
+    if (await locked(email)) return c.json({ error: 'rate_limited' }, 429);
+    if (!(await verifyPassword(parsed.data.password, admin.password_hash as string))) {
+      await failed(email);
+      return c.json({ error: 'bad_credentials' }, 403);
+    }
+    const step = await verifyTotp(base32Decode(admin.totp_pending as string), parsed.data.code, now().getTime());
+    if (step === null) {
+      await failed(email);
+      return c.json({ error: 'bad_code' }, 400);
+    }
+    await sql`
+      update app.admins set totp_secret = totp_pending, totp_pending = null, totp_last_step = ${step}
+      where id = ${c.var.adminId}`;
+    // Devices that signed in with the password alone sign in again, now with a code.
+    const signedOut = await revokeOtherSessions(sql, c.var.adminId, c.var.sessionHash);
+    return c.json({ ok: true, signedOut });
+  });
+
+  r.post('/2fa/disable', async (c) => {
+    const parsed = confirmSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'validation' }, 400);
+    const [admin] = await sql`select email, password_hash, totp_secret from app.admins where id = ${c.var.adminId}`;
+    const email = admin.email as string;
+    if (!admin.totp_secret) return c.json({ ok: true });
+    if (await locked(email)) return c.json({ error: 'rate_limited' }, 429);
+    if (!(await verifyPassword(parsed.data.password, admin.password_hash as string))) {
+      await failed(email);
+      return c.json({ error: 'bad_credentials' }, 403);
+    }
+    if (!(await useCode(c.var.adminId, admin.totp_secret as string, parsed.data.code))) {
+      await failed(email);
+      return c.json({ error: 'bad_code' }, 400);
+    }
+    await sql`update app.admins set totp_secret = null, totp_pending = null, totp_last_step = null where id = ${c.var.adminId}`;
+    return c.json({ ok: true });
   });
 
   r.get('/orders', async (c) => {
@@ -131,6 +251,7 @@ export function adminRoutes({ sql, now, fetch: fetchImpl }: { sql: Sql; now: () 
       select mime, data from app.order_photos where id = ${Number(c.req.param('photo'))} and order_id = ${Number(c.req.param('id'))}`;
     if (!photo) return c.json({ error: 'not_found' }, 404);
     c.header('Content-Type', photo.mime as string);
+    c.header('Content-Security-Policy', FILE_CSP);
     c.header('Cache-Control', 'private, max-age=86400');
     return c.body(photo.data as Uint8Array<ArrayBuffer>);
   });
@@ -175,9 +296,10 @@ export function adminRoutes({ sql, now, fetch: fetchImpl }: { sql: Sql; now: () 
   });
 
   r.post('/push/unsubscribe', async (c) => {
-    const body = (await readJson(c)) as { endpoint?: unknown } | undefined;
-    if (typeof body?.endpoint !== 'string') return c.json({ error: 'validation' }, 400);
-    await sql`delete from app.push_subscriptions where endpoint = ${body.endpoint}`;
+    const parsed = unsubscribeSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'validation' }, 400);
+    // Only this owner's own subscription.
+    await sql`delete from app.push_subscriptions where endpoint = ${parsed.data.endpoint} and admin_id = ${c.var.adminId}`;
     return c.json({ ok: true });
   });
 
@@ -224,7 +346,8 @@ export function adminRoutes({ sql, now, fetch: fetchImpl }: { sql: Sql; now: () 
     return c.json({ ok: true });
   });
 
-  r.put('/catalog', bodyLimit({ maxSize: 512 * 1024 }), async (c) => {
+  // Body size limits for the next three routes are set in app.ts.
+  r.put('/catalog', async (c) => {
     const parsed = catalogSchema.safeParse(await readJson(c));
     if (!parsed.success) {
       return c.json({ error: 'validation', fields: issuesToFields(parsed.error.issues), issues: parsed.error.issues.map((i) => ({ path: i.path.map(String).join('.'), message: i.message })) }, 400);
@@ -233,7 +356,7 @@ export function adminRoutes({ sql, now, fetch: fetchImpl }: { sql: Sql; now: () 
     return c.json({ catalog: parsed.data });
   });
 
-  r.put('/company', bodyLimit({ maxSize: 64 * 1024 }), async (c) => {
+  r.put('/company', async (c) => {
     const parsed = companySchema.safeParse(await readJson(c));
     if (!parsed.success) return c.json({ error: 'validation', fields: issuesToFields(parsed.error.issues) }, 400);
     const current = await getCompany(sql);
@@ -242,7 +365,7 @@ export function adminRoutes({ sql, now, fetch: fetchImpl }: { sql: Sql; now: () 
     return c.json({ company });
   });
 
-  r.post('/logo', bodyLimit({ maxSize: 2 * 1024 * 1024 }), async (c) => {
+  r.post('/logo', async (c) => {
     const parsed = logoSchema.safeParse(await readJson(c));
     if (!parsed.success) return c.json({ error: 'validation', fields: issuesToFields(parsed.error.issues) }, 400);
     const files = [

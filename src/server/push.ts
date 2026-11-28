@@ -1,4 +1,5 @@
 import type { Sql } from './db';
+import { redact } from './log';
 import { getKv, setKv } from './repo';
 import { encryptPayload, generateVapidKeys, type VapidKeys, vapidAuthorization } from './webpush';
 
@@ -57,7 +58,7 @@ export async function pushToAll(sql: Sql, fetchImpl: typeof fetch, payload: Push
       } else if (res.ok) {
         sent++;
       } else {
-        console.error('push failed', res.status, await res.text().catch(() => ''));
+        console.error(`push failed: ${res.status} ${redact((await res.text().catch(() => '')).slice(0, 300))}`);
       }
     }),
   );

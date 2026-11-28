@@ -136,14 +136,21 @@ describe('POST /api/orders', () => {
   });
 
   it('limits one address to 10 new orders in 10 minutes', async () => {
-    for (let i = 0; i < 10; i++) expect((await postOrder(validOrder(), '10.9.9.9')).status).toBe(201);
-    const blocked = await postOrder(validOrder(), '10.9.9.9');
+    const withPhone = (i: number) => {
+      const order = validOrder();
+      order.customer.phone = `8 701 100 00 ${String(i).padStart(2, '0')}`;
+      return order;
+    };
+    for (let i = 0; i < 10; i++) expect((await postOrder(withPhone(i), '10.9.9.9')).status).toBe(201);
+    const blocked = await postOrder(withPhone(10), '10.9.9.9');
     expect(blocked.status).toBe(429);
-    expect((await postOrder(validOrder(), '10.9.9.10')).status).toBe(201);
+    expect((await postOrder(withPhone(11), '10.9.9.10')).status).toBe(201);
   });
 
   it('rejects a body that is not JSON', async () => {
-    const res = await app.request('/api/orders', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'hello' });
-    expect(res.status).toBe(400);
+    const res = await app.request('/api/orders', { method: 'POST', headers: { 'content-type': 'text/plain', 'sec-fetch-site': 'same-origin' }, body: 'hello' });
+    expect(res.status).toBe(415);
+    const broken = await app.request('/api/orders', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"clientKey":' });
+    expect(broken.status).toBe(400);
   });
 });

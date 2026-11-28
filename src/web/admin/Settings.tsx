@@ -1,4 +1,4 @@
-import { Bell, Copy, Download, LogOut, Send } from 'lucide-preact';
+import { Bell, Copy, Download, KeyRound, LogOut, Send, ShieldCheck } from 'lucide-preact';
 import qrcode from 'qrcode-generator';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { Company } from '../../shared/catalog';
@@ -10,9 +10,9 @@ import { config, me, onAuthError, type TelegramInfo } from './state';
 
 const SWATCHES = ['#0B6E78', '#2747D9', '#127C56', '#7A3E8E', '#C8553D', '#33414D'];
 
-function Section({ title, children }: { title: string; children: preact.ComponentChildren }) {
+function Section({ title, id, children }: { title: string; id?: string; children: preact.ComponentChildren }) {
   return (
-    <section class="card" style="margin-top:18px">
+    <section class="card" style="margin-top:18px" id={id}>
       <h2 style="margin-bottom:14px">{title}</h2>
       {children}
     </section>
@@ -370,18 +370,202 @@ function TelegramBlock() {
   );
 }
 
+const qrDataUrl = (text: string) => {
+  const qr = qrcode(0, 'M');
+  qr.addData(text);
+  qr.make();
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true }))}`;
+};
+
+function twoFactorProblem(e: unknown): string {
+  if (!(e instanceof ApiError)) return 'Нет связи с сервером';
+  if (e.status === 429) return 'Слишком много попыток. Подождите 15 минут.';
+  if (e.body.error === 'bad_code') return 'Код не подошёл. Введите свежий код из приложения.';
+  if (e.body.error === 'bad_credentials') return 'Пароль не подходит';
+  return 'Не получилось. Попробуйте ещё раз.';
+}
+
+/** Two-step sign-in: a code from an authenticator app on the owner's phone on top of the password. */
+function TwoFactorBlock() {
+  const on = me.value?.totp ?? false;
+  const [setup, setSetup] = useState<{ secret: string; uri: string } | null>(null);
+  const [turningOff, setTurningOff] = useState(false);
+  const [password, setPassword] = useState('');
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const qr = useMemo(() => (setup ? qrDataUrl(setup.uri) : null), [setup?.uri]);
+  const ready = code.replace(/\s/g, '').length === 6 && password.length > 0;
+
+  function clear() {
+    setPassword('');
+    setCode('');
+  }
+
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
+    setMsg(null);
+    try {
+      await action();
+    } catch (e) {
+      if (!onAuthError(e)) setMsg({ ok: false, text: twoFactorProblem(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const start = () =>
+    run(async () => {
+      setSetup(await api<{ secret: string; uri: string }>('POST', '/admin/2fa/setup', {}));
+    });
+
+  const enable = () =>
+    run(async () => {
+      const r = await api<{ signedOut: number }>('POST', '/admin/2fa/enable', { password, code });
+      if (me.value) me.value = { ...me.value, totp: true };
+      setSetup(null);
+      clear();
+      setMsg({ ok: true, text: r.signedOut > 0 ? `Двухэтапный вход включён. На других устройствах выполнен выход: ${r.signedOut}.` : 'Двухэтапный вход включён.' });
+    });
+
+  const disable = () =>
+    run(async () => {
+      await api('POST', '/admin/2fa/disable', { password, code });
+      if (me.value) me.value = { ...me.value, totp: false };
+      setTurningOff(false);
+      clear();
+      setMsg({ ok: true, text: 'Двухэтапный вход выключен.' });
+    });
+
+  const fields = (
+    <div class="ed-row">
+      <Field label="Код из приложения" htmlFor="tf-code">
+        <input id="tf-code" class="input num" inputMode="numeric" autoComplete="one-time-code" maxLength={7} value={code} onInput={(e) => setCode((e.target as HTMLInputElement).value)} />
+      </Field>
+      <Field label="Пароль от кабинета" htmlFor="tf-pass">
+        <input id="tf-pass" class="input" type="password" autoComplete="current-password" value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} />
+      </Field>
+    </div>
+  );
+  const note = msg && (
+    <p class="small" style={`color:${msg.ok ? 'var(--ok)' : 'var(--danger)'}`} role={msg.ok ? 'status' : 'alert'}>
+      {msg.text}
+    </p>
+  );
+
+  if (on) {
+    return (
+      <div class="stack" style="--gap:12px">
+        <p class="small twofa-on">
+          <ShieldCheck size={18} aria-hidden="true" /> Включён. При входе кабинет спрашивает код из приложения на телефоне.
+        </p>
+        <p class="tiny muted">Потеряли телефон? Двухэтапный вход можно выключить на сервере командой disable-2fa (она описана в README).</p>
+        {turningOff ? (
+          <>
+            {fields}
+            <div class="actions" style="margin-top:0">
+              <button type="button" class="btn btn-ghost btn-small" disabled={busy || !ready} onClick={() => void disable()}>
+                Выключить двухэтапный вход
+              </button>
+              <button
+                type="button"
+                class="link-btn"
+                onClick={() => {
+                  setTurningOff(false);
+                  clear();
+                }}
+              >
+                Отмена
+              </button>
+            </div>
+          </>
+        ) : (
+          <div class="actions" style="margin-top:0">
+            <button type="button" class="link-btn" onClick={() => setTurningOff(true)}>
+              Выключить
+            </button>
+          </div>
+        )}
+        {note}
+      </div>
+    );
+  }
+
+  if (!setup) {
+    return (
+      <div class="stack" style="--gap:12px">
+        <p class="small">Кроме пароля кабинет будет спрашивать код из приложения на вашем телефоне. Даже если пароль узнают, без телефона в кабинет не войти.</p>
+        <p class="tiny muted">Подойдёт любое приложение для кодов: Google Authenticator, Microsoft Authenticator, Яндекс Ключ, 1Password.</p>
+        <div class="actions" style="margin-top:0">
+          <button type="button" class="btn btn-primary btn-small" disabled={busy} onClick={() => void start()}>
+            <KeyRound size={16} /> Включить
+          </button>
+        </div>
+        {note}
+      </div>
+    );
+  }
+
+  return (
+    <div class="stack" style="--gap:14px">
+      <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-start">
+        {qr && <img class="qr" src={qr} alt="QR-код для приложения с кодами" />}
+        <ol class="steps" style="flex:1;min-width:220px">
+          <li>
+            Откройте приложение для кодов и отсканируйте QR-код. Если кабинет открыт на этом же телефоне, нажмите «Добавить в приложение» или введите ключ вручную.
+          </li>
+          <li>Введите 6 цифр, которые покажет приложение, и пароль от кабинета.</li>
+        </ol>
+      </div>
+      <div class="twofa-key" aria-label="Ключ для ручного ввода">
+        {setup.secret.replace(/(.{4})/g, '$1 ').trim()}
+      </div>
+      <div class="actions" style="margin-top:0">
+        <a class="btn btn-ghost btn-small" href={setup.uri}>
+          <KeyRound size={16} /> Добавить в приложение
+        </a>
+        <button
+          type="button"
+          class="btn btn-ghost btn-small"
+          onClick={() =>
+            void navigator.clipboard.writeText(setup.secret).then(() => {
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1800);
+            })
+          }
+        >
+          <Copy size={16} /> {copied ? 'Скопировано' : 'Скопировать ключ'}
+        </button>
+      </div>
+      {fields}
+      <div class="actions" style="margin-top:0">
+        <button type="button" class="btn btn-primary btn-small" disabled={busy || !ready} onClick={() => void enable()}>
+          Подтвердить
+        </button>
+        <button
+          type="button"
+          class="link-btn"
+          onClick={() => {
+            setSetup(null);
+            clear();
+          }}
+        >
+          Отмена
+        </button>
+      </div>
+      {note}
+    </div>
+  );
+}
+
 function LinkBlock() {
   const url = `${location.origin}/`;
-  const svg = useMemo(() => {
-    const qr = qrcode(0, 'M');
-    qr.addData(url);
-    qr.make();
-    return qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
-  }, [url]);
+  const src = useMemo(() => qrDataUrl(url), [url]);
   const [copied, setCopied] = useState(false);
   return (
     <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-start">
-      <img class="qr" src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`} alt={`QR-код: ${url}`} />
+      <img class="qr" src={src} alt={`QR-код: ${url}`} />
       <div class="stack" style="flex:1;min-width:200px">
         <p class="small muted">Отправляйте ссылку клиентам, печатайте QR-код на визитках и машине.</p>
         <div class="num" style="font-size:14px;word-break:break-all">
@@ -400,7 +584,7 @@ function LinkBlock() {
           >
             <Copy size={16} /> {copied ? 'Скопировано' : 'Скопировать'}
           </button>
-          <a class="btn btn-ghost btn-small" download="qr-zakaz.svg" href={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`}>
+          <a class="btn btn-ghost btn-small" download="qr-zakaz.svg" href={src}>
             <Download size={16} /> QR-код
           </a>
         </div>
@@ -473,6 +657,11 @@ function AccountBlock() {
 }
 
 export function Settings() {
+  const loaded = config.value !== null;
+  // The banner about two-step sign-in links here (#/settings/2fa).
+  useEffect(() => {
+    if (loaded && location.hash === '#/settings/2fa') document.getElementById('twofa')?.scrollIntoView({ block: 'start' });
+  }, [loaded]);
   if (!config.value) return <div class="col a-page">Загружаем…</div>;
   return (
     <div class="col a-page">
@@ -494,6 +683,9 @@ export function Settings() {
       </Section>
       <Section title="Вход">
         <AccountBlock />
+      </Section>
+      <Section title="Двухэтапный вход" id="twofa">
+        <TwoFactorBlock />
       </Section>
     </div>
   );

@@ -96,4 +96,15 @@ begin
 end $$;
 `,
   },
+  {
+    // Two-step sign-in: the confirmed secret, one waiting for its first code, and the last step used
+    // (a code is accepted once). Secrets are base32 text, as authenticator apps show them.
+    id: 2,
+    sql: `
+alter table app.admins
+  add column totp_secret text,
+  add column totp_pending text,
+  add column totp_last_step bigint;
+`,
+  },
 ];

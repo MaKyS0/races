@@ -2,6 +2,7 @@ import { formatVisitDate, fullAddress, lineSize, lineTitle } from '../shared/des
 import { formatMoney, formatPhone, l10n } from '../shared/format';
 import type { Quote } from '../shared/pricing';
 import type { Sql } from './db';
+import { logError } from './log';
 import { pushToAll } from './push';
 import { getKv } from './repo';
 import { escapeHtml, getTelegram, sendToChats } from './telegram';
@@ -70,6 +71,6 @@ export async function notifyNewOrder(ctx: { sql: Sql; fetch: typeof fetch }, ord
   });
 
   for (const r of await Promise.allSettled([telegram, push])) {
-    if (r.status === 'rejected') console.error('notification failed', r.reason);
+    if (r.status === 'rejected') logError('notification failed', r.reason);
   }
 }

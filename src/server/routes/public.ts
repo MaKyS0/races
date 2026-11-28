@@ -1,14 +1,13 @@
 import { Hono } from 'hono';
-import { bodyLimit } from 'hono/body-limit';
 import { DATE_AHEAD_DAYS, issuesToFields, kzToday, MAX_PHOTO_BYTES, orderInputSchema } from '../../shared/order';
 import { type Quote, QuoteError, quote } from '../../shared/pricing';
 import type { AppEnv, Deps } from '../app';
 import { decodeImage, isRealDate, readJson } from '../http';
-import { clientIp, hit } from '../ratelimit';
+import { clientIp, hit, type IpSource, type Limits } from '../ratelimit';
 import { findOrderByClientKey, getCatalog, getCompany, insertOrder } from '../repo';
 
-export function publicRoutes(deps: Required<Pick<Deps, 'sql' | 'now' | 'onOrderCreated'>>) {
-  const { sql, now } = deps;
+export function publicRoutes(deps: Required<Pick<Deps, 'sql' | 'now' | 'onOrderCreated'>> & { limits: Limits; ipSource: IpSource }) {
+  const { sql, now, limits, ipSource } = deps;
   const r = new Hono<AppEnv>();
 
   r.get('/health', (c) => c.json({ ok: true }));
@@ -19,7 +18,8 @@ export function publicRoutes(deps: Required<Pick<Deps, 'sql' | 'now' | 'onOrderC
     return c.json({ catalog, company });
   });
 
-  r.post('/orders', bodyLimit({ maxSize: 4 * 1024 * 1024, onError: (c) => c.json({ error: 'too_large' }, 413) }), async (c) => {
+  // The body size limit (4 MB, up to 3 photos) is set in app.ts.
+  r.post('/orders', async (c) => {
     const body = await readJson(c);
     if (body === undefined) return c.json({ error: 'bad_json' }, 400);
     const parsed = orderInputSchema.safeParse(body);
@@ -55,7 +55,14 @@ export function publicRoutes(deps: Required<Pick<Deps, 'sql' | 'now' | 'onOrderC
       return c.json({ error: 'validation', fields: [e.index === undefined ? 'items' : `items.${e.index}`] }, 400);
     }
 
-    if (!(await hit(sql, `order:${clientIp((n) => c.req.header(n))}`, 10, 600))) return c.json({ error: 'rate_limited' }, 429);
+    // Only orders that would be created count: retries and rejected forms do not use the limits up.
+    // Per address, per phone number and for everyone together, each checked only if the previous passed.
+    const ip = clientIp(ipSource, (n) => c.req.header(n));
+    const allowed =
+      (await hit(sql, `order:${ip}`, limits.ordersPerIp, 600)) &&
+      (await hit(sql, `order-phone:${input.customer.phone}`, limits.ordersPerPhone, 86_400)) &&
+      (await hit(sql, 'order-all', limits.ordersPerHour, 3600));
+    if (!allowed) return c.json({ error: 'rate_limited' }, 429);
 
     const order = await insertOrder(sql, {
       clientKey: input.clientKey,

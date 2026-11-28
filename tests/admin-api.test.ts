@@ -51,7 +51,8 @@ describe('login', () => {
     const cookie = res.headers.get('set-cookie') ?? '';
     expect(cookie).toMatch(/^sid=[A-Za-z0-9_-]{43};/);
     expect(cookie).toMatch(/HttpOnly/i);
-    expect(cookie).toMatch(/SameSite=Lax/i);
+    expect(cookie).toMatch(/SameSite=Strict/i);
+    expect(cookie).toMatch(/Path=\/api(;|$)/);
     const [row] = await sql`select count(*)::int as n from app.sessions`;
     expect(row.n).toBe(1);
   });
@@ -73,7 +74,7 @@ describe('session', () => {
     expect((await app.request('/api/admin/me', as('sid=forged'))).status).toBe(401);
     const cookie = await session();
     const me = await app.request('/api/admin/me', as(cookie));
-    expect(await me.json()).toEqual({ email: 'owner@example.kz' });
+    expect(await me.json()).toEqual({ email: 'owner@example.kz', totp: false });
   });
 
   it('expires sessions after their time', async () => {

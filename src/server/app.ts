@@ -1,8 +1,14 @@
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { csrf } from 'hono/csrf';
+import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import ru from 'zod/v4/locales/ru.js';
 import { migrate, type Sql } from './db';
+import { API_CSP } from './headers';
+import { logError } from './log';
 import { notifyNewOrder } from './notify';
+import { DEFAULT_LIMITS, type IpSource, type Limits } from './ratelimit';
 import { adminRoutes } from './routes/admin';
 import { assetRoutes } from './routes/assets';
 import { publicRoutes } from './routes/public';
@@ -15,12 +21,28 @@ export interface Deps {
   now?: () => Date;
   /** Called with the id of every newly created order (after the response is built). */
   onOrderCreated?: (orderId: number) => void;
+  /** Where the client address comes from (see clientIp). Default: our own reverse proxy. */
+  ipSource?: IpSource;
+  /** Overrides for request limits (tests use small ones). */
+  limits?: Partial<Limits>;
 }
 
 export type AppEnv = { Variables: { adminId: number; sessionHash: string } };
 
 // Validation messages the owner may see in the price editor are in Russian.
 z.config(ru());
+
+const SAFE_METHOD = /^(GET|HEAD|OPTIONS)$/;
+const JSON_TYPE = /^application\/json\s*(;|$)/i;
+
+/** Largest body each endpoint reads; everything else gets 32 KB. */
+const BODY_LIMITS: Record<string, number> = {
+  '/api/orders': 4 * 1024 * 1024, // up to 3 photos
+  '/api/admin/logo': 2 * 1024 * 1024,
+  '/api/admin/catalog': 512 * 1024,
+  '/api/admin/company': 64 * 1024,
+};
+const DEFAULT_BODY_LIMIT = 32 * 1024;
 
 export function createApp(deps: Deps) {
   const sql = deps.sql;
@@ -29,31 +51,61 @@ export function createApp(deps: Deps) {
   const defer =
     deps.defer ??
     ((p: Promise<unknown>) => {
-      p.catch((e) => console.error('background task failed', e));
+      p.catch((e) => logError('background task failed', e));
     });
   const onOrderCreated = deps.onOrderCreated ?? ((id: number) => defer(notifyNewOrder({ sql, fetch: fetchImpl }, id)));
+  const limits: Limits = { ...DEFAULT_LIMITS, ...deps.limits };
+  const ipSource = deps.ipSource ?? 'proxy';
 
   let ready: Promise<void> | null = null;
   const app = new Hono<AppEnv>().basePath('/api');
 
+  // On every answer, errors included.
   app.use('*', async (c, next) => {
+    await next();
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('X-Frame-Options', 'DENY');
+    if (!c.res.headers.has('Content-Security-Policy')) c.header('Content-Security-Policy', API_CSP);
+  });
+
+  // CSRF, two fences. The framework's own check refuses form-style posts from other sites. And every change
+  // must be JSON from our own pages: another site can neither send JSON without the browser asking us first
+  // (CORS, which we never allow) nor claim Sec-Fetch-Site: same-origin.
+  app.use('*', csrf());
+  app.use('*', async (c, next) => {
+    if (SAFE_METHOD.test(c.req.method)) return next();
+    const site = c.req.header('sec-fetch-site');
+    if (site !== undefined && site !== 'same-origin') return c.json({ error: 'forbidden' }, 403);
+    if (!JSON_TYPE.test(c.req.header('content-type') ?? '')) return c.json({ error: 'unsupported_media_type' }, 415);
+    return next();
+  });
+
+  const tooLarge = { onError: (c: Parameters<MiddlewareHandler>[0]) => c.json({ error: 'too_large' }, 413) };
+  const bodyLimits = new Map(Object.entries(BODY_LIMITS).map(([path, maxSize]) => [path, bodyLimit({ maxSize, ...tooLarge })]));
+  const defaultBodyLimit = bodyLimit({ maxSize: DEFAULT_BODY_LIMIT, ...tooLarge });
+  app.use('*', (c, next) => (bodyLimits.get(c.req.path) ?? defaultBodyLimit)(c, next));
+
+  app.use('*', async (_c, next) => {
     ready ??= migrate(sql).catch((e) => {
       ready = null;
       throw e;
     });
     await ready;
     await next();
-    c.header('X-Content-Type-Options', 'nosniff');
   });
 
   app.onError((err, c) => {
-    console.error(err);
+    if (err instanceof HTTPException) {
+      return c.json({ error: err.status === 403 ? 'forbidden' : err.status === 413 ? 'too_large' : 'bad_request' }, err.status);
+    }
+    // The answer says nothing about the cause; the log has it, with secrets masked.
+    logError(`${c.req.method} ${c.req.path}`, err);
     return c.json({ error: 'server' }, 500);
   });
   app.notFound((c) => c.json({ error: 'not_found' }, 404));
 
-  app.route('/', publicRoutes({ sql, now, onOrderCreated }));
+  app.route('/', publicRoutes({ sql, now, onOrderCreated, limits, ipSource }));
   app.route('/', assetRoutes({ sql }));
-  app.route('/admin', adminRoutes({ sql, now, fetch: fetchImpl }));
+  app.route('/admin', adminRoutes({ sql, now, fetch: fetchImpl, limits, ipSource }));
   return app;
 }

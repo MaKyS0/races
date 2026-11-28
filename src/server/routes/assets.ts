@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { l10n } from '../../shared/format';
 import type { AppEnv } from '../app';
 import type { Sql } from '../db';
+import { FILE_CSP } from '../headers';
 import { getCompany } from '../repo';
 
 const ASSETS = new Set(['logo', 'icon-192', 'icon-512', 'icon-180']);
@@ -16,6 +17,7 @@ export function assetRoutes({ sql }: { sql: Sql }) {
     const [asset] = await sql`select mime, data from app.assets where name = ${name}`;
     if (!asset) return c.json({ error: 'not_found' }, 404);
     c.header('Content-Type', asset.mime as string);
+    c.header('Content-Security-Policy', FILE_CSP);
     c.header('Cache-Control', c.req.query('v') ? 'public, max-age=31536000, immutable' : 'no-cache');
     return c.body(asset.data as Uint8Array<ArrayBuffer>);
   });

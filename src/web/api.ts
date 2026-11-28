@@ -11,11 +11,13 @@ export class ApiError extends Error {
 export const isNetworkError = (e: unknown) => e instanceof TypeError;
 
 export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+  // Changes always go as JSON: the server refuses anything else (that is part of its CSRF protection).
+  const change = method !== 'GET' && method !== 'HEAD';
   const res = await fetch(`/api${path}`, {
     method,
     credentials: 'same-origin',
-    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: change ? { 'content-type': 'application/json' } : undefined,
+    body: change ? JSON.stringify(body ?? {}) : undefined,
   });
   const text = await res.text();
   let data: unknown = {};

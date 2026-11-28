@@ -643,3 +643,40 @@ body.admin {
   margin: 0 auto;
   padding: calc(64px + env(safe-area-inset-top, 0px)) var(--gutter) 40px;
 }
+
+/* Two-step sign-in ------------------------------------------------------------ */
+.notice.warn {
+  background: #fff3cf;
+  color: var(--tape-ink);
+}
+
+.twofa-banner {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin-top: 16px;
+  text-decoration: none;
+}
+
+.twofa-banner svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.twofa-on {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--ok);
+}
+
+.twofa-key {
+  padding: 12px 14px;
+  border-radius: var(--r-field);
+  background: var(--sunken);
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, 'Roboto Mono', monospace;
+  font-size: 16px;
+  letter-spacing: 0.06em;
+  word-spacing: 0.2em;
+  user-select: all;
+}

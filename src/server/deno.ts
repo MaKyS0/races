@@ -4,6 +4,7 @@
  */
 import { createApp } from './app';
 import { createSql } from './db';
+import { logError } from './log';
 
 declare const Deno: {
   env: { get(name: string): string | undefined };
@@ -17,8 +18,10 @@ if (!url) throw new Error('SUPABASE_DB_URL is not set');
 const sql = createSql(url, 3);
 const app = createApp({
   sql,
+  // Requests come through the Vercel rewrite (see ratelimit.ts).
+  ipSource: 'supabase',
   defer: (p) => {
-    const guarded = p.catch((e) => console.error('background task failed', e));
+    const guarded = p.catch((e) => logError('background task failed', e));
     if (typeof EdgeRuntime !== 'undefined') EdgeRuntime.waitUntil(guarded);
   },
 });

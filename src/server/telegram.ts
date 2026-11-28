@@ -1,4 +1,5 @@
 import type { Sql } from './db';
+import { redact } from './log';
 import { getKv, setKv } from './repo';
 
 export interface TelegramChat {
@@ -25,7 +26,8 @@ export async function tg<T>(fetchImpl: typeof fetch, token: string, method: stri
       body: JSON.stringify(body),
     });
   } catch (e) {
-    throw new TelegramError(`network: ${(e as Error).message}`);
+    // Deno's fetch errors quote the URL, and the URL holds the bot token.
+    throw new TelegramError(`network: ${redact((e as Error).message)}`);
   }
   const data = (await res.json().catch(() => ({}))) as { ok?: boolean; result?: T; description?: string };
   if (!data.ok) throw new TelegramError(data.description ?? `HTTP ${res.status}`);

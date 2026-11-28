@@ -1,4 +1,4 @@
-import { ClipboardList, Settings as SettingsIcon, Tags } from 'lucide-preact';
+import { ClipboardList, Settings as SettingsIcon, ShieldAlert, Tags } from 'lucide-preact';
 import { useEffect, useState } from 'preact/hooks';
 import { applyAccent } from '../accent';
 import { ApiError, api } from '../api';
@@ -32,9 +32,20 @@ function useRoute(): Route {
   return route;
 }
 
+function loginError(err: unknown): string {
+  if (!(err instanceof ApiError)) return 'Нет связи с сервером';
+  if (err.status === 429) return 'Слишком много попыток. Подождите 15 минут.';
+  if (err.body.error === 'bad_code') return 'Код не подошёл. Введите свежий код из приложения.';
+  if (err.status === 401) return 'Неверная почта или пароль';
+  return 'Не получилось войти. Попробуйте ещё раз.';
+}
+
 function Login() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [code, setCode] = useState('');
+  /** The password was right and the account asks for a code from the authenticator app. */
+  const [needCode, setNeedCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   async function submit(e: Event) {
@@ -42,10 +53,14 @@ function Login() {
     setBusy(true);
     setError(null);
     try {
-      await api('POST', '/admin/login', { email, password });
+      await api('POST', '/admin/login', needCode ? { email, password, code } : { email, password });
       await loadMe();
     } catch (err) {
-      setError(err instanceof ApiError && err.status === 429 ? 'Слишком много попыток. Подождите 15 минут.' : err instanceof ApiError && err.status === 401 ? 'Неверная почта или пароль' : 'Нет связи с сервером');
+      if (err instanceof ApiError && err.body.error === 'totp_required') setNeedCode(true);
+      else {
+        if (err instanceof ApiError && err.body.error === 'bad_code') setCode('');
+        setError(loginError(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -60,6 +75,21 @@ function Login() {
       <Field label="Пароль" htmlFor="l-pass">
         <input id="l-pass" class="input" type="password" autoComplete="current-password" required value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} />
       </Field>
+      {needCode && (
+        <Field label="Код из приложения" htmlFor="l-code" hint="6 цифр из приложения для кодов на вашем телефоне">
+          <input
+            id="l-code"
+            class="input num"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            maxLength={7}
+            required
+            autoFocus
+            value={code}
+            onInput={(e) => setCode((e.target as HTMLInputElement).value)}
+          />
+        </Field>
+      )}
       {error && (
         <div class="notice error" role="alert">
           {error}
@@ -122,6 +152,16 @@ export function AdminApp() {
         </div>
       </header>
       <main>
+        {!me.value.totp && route.name !== 'settings' && (
+          <div class="col">
+            <a class="notice warn twofa-banner" href="#/settings/2fa">
+              <ShieldAlert size={20} aria-hidden="true" />
+              <span>
+                <b>Включите двухэтапный вход.</b> Тогда без кода с вашего телефона в кабинет не войдут, даже если узнают пароль.
+              </span>
+            </a>
+          </div>
+        )}
         {route.name === 'orders' && <Orders />}
         {route.name === 'order' && <OrderView id={route.id} />}
         {route.name === 'prices' && <Prices />}

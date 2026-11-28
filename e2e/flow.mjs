@@ -1,4 +1,6 @@
 // End-to-end: a customer orders, the owner sees and confirms it, changes a price, the customer sees the new price.
+// Pages must load under the Content-Security-Policy without a single violation. In local mode the owner also
+// turns on two-step sign-in and signs in again with a code from the "authenticator app".
 //
 //   node e2e/flow.mjs                      starts the built server (dist/, dist-server/) on a throwaway database
 //   BASE_URL=https://… ADMIN_EMAIL=… ADMIN_PASSWORD=… node e2e/flow.mjs     runs against a deployed copy
@@ -6,6 +8,7 @@
 // Local mode needs TEST_DATABASE_URL (default postgres://postgres:postgres@localhost:5432/postgres) and `npm run build`.
 // The price change is reverted at the end, so a deployed copy keeps its prices.
 import { spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -22,6 +25,40 @@ const cleanup = [];
 
 function step(text) {
   console.log(`· ${text}`);
+}
+
+/** The 6-digit code an authenticator app shows for a base32 secret at `timeMs` (RFC 6238). */
+function totpAt(secret, timeMs) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const bytes = [];
+  let bits = 0;
+  let value = 0;
+  for (const ch of secret.replace(/\s/g, '')) {
+    value = ((value << 5) | alphabet.indexOf(ch)) & 0xffff;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(timeMs / 30000)));
+  const mac = createHmac('sha1', Buffer.from(bytes)).update(counter).digest();
+  return String((mac.readUInt32BE(mac[19] & 15) & 0x7fffffff) % 1e6).padStart(6, '0');
+}
+
+/** A context whose pages report every CSP violation and page error into `errors`. */
+async function watchedPage(browser, name, errors) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, locale: 'ru-RU' });
+  await context.addInitScript(() =>
+    document.addEventListener('securitypolicyviolation', (e) => console.error(`CSP violation: ${e.violatedDirective} ${e.blockedURI}`)),
+  );
+  const page = await context.newPage();
+  page.on('pageerror', (e) => errors.push(`${name}: ${e}`));
+  page.on('console', (m) => {
+    if (m.type() === 'error' && /CSP violation|Content Security Policy/i.test(m.text())) errors.push(`${name}: ${m.text()}`);
+  });
+  return page;
 }
 
 async function startLocal() {
@@ -66,16 +103,19 @@ async function expectText(locator, text, what) {
 }
 
 async function main() {
-  if (!BASE) await startLocal();
+  const local = !BASE;
+  if (local) await startLocal();
   step(`against ${BASE}`);
   const browser = await chromium.launch();
   cleanup.unshift(() => browser.close());
   const pageErrors = [];
 
   // ---------------------------------------------------------------- customer
-  const customer = await (await browser.newContext({ viewport: { width: 390, height: 844 }, locale: 'ru-RU' })).newPage();
-  customer.on('pageerror', (e) => pageErrors.push(`customer: ${e}`));
-  await customer.goto(`${BASE}/`);
+  const customer = await watchedPage(browser, 'customer', pageErrors);
+  const first = await customer.goto(`${BASE}/`);
+  const csp = first?.headers()['content-security-policy'] ?? '';
+  if (!csp.includes("script-src 'self'") || !csp.includes("frame-ancestors 'none'")) throw new Error(`page has no strict CSP: "${csp}"`);
+  step('the page carries a strict Content-Security-Policy');
   await customer.evaluate(() => localStorage.clear());
   await customer.reload();
   step('customer chooses the city and a wool carpet 4 × 2,5 m, deep, with stains');
@@ -113,8 +153,7 @@ async function main() {
   step(`order №${number} accepted`);
 
   // ---------------------------------------------------------------- owner
-  const owner = await (await browser.newContext({ viewport: { width: 390, height: 844 }, locale: 'ru-RU' })).newPage();
-  owner.on('pageerror', (e) => pageErrors.push(`owner: ${e}`));
+  const owner = await watchedPage(browser, 'owner', pageErrors);
   await owner.goto(`${BASE}/admin/`);
   step('owner signs in and finds the order among the new ones');
   await owner.locator('#l-email').fill(EMAIL);
@@ -161,6 +200,52 @@ async function main() {
   await deepAgain.fill(before);
   await owner.getByRole('button', { name: 'Сохранить' }).click();
   await owner.getByText('Цены сохранены.').waitFor();
+
+  if (local) {
+    // Only on the throwaway local copy: on a deployed copy this would switch on 2FA for the real owner.
+    const shot = async (page, name) => {
+      if (process.env.SHOTS_DIR) await page.screenshot({ path: `${process.env.SHOTS_DIR}/${name}.png`, fullPage: false });
+    };
+    step('owner follows the reminder and turns on two-step sign-in');
+    await owner.goto(`${BASE}/admin/#/orders`);
+    const ordersHeading = owner.getByRole('heading', { name: 'Заказы' });
+    await ordersHeading.waitFor();
+    await owner.locator('.twofa-banner').waitFor();
+    await shot(owner, '2fa-reminder');
+    await owner.locator('.twofa-banner').click();
+    const twofa = owner.locator('#twofa');
+    await twofa.getByRole('button', { name: 'Включить', exact: true }).click();
+    const secret = (await twofa.locator('.twofa-key').innerText()).replace(/\s/g, '');
+    if (!/^[A-Z2-7]{32}$/.test(secret)) throw new Error(`unexpected secret format (${secret.length} characters)`);
+    await twofa.locator('.qr').waitFor();
+    await twofa.scrollIntoViewIfNeeded();
+    await shot(owner, '2fa-setup');
+    await twofa.locator('#tf-code').fill(totpAt(secret, Date.now()));
+    await twofa.locator('#tf-pass').fill(PASSWORD);
+    await twofa.getByRole('button', { name: 'Подтвердить' }).click();
+    await twofa.getByText('Двухэтапный вход включён').waitFor();
+    await shot(owner, '2fa-on');
+    await owner.goto(`${BASE}/admin/#/orders`);
+    await ordersHeading.waitFor();
+    if (await owner.locator('.twofa-banner').count()) throw new Error('the 2FA reminder is still shown');
+
+    step('signing in on another device now asks for the code');
+    const phone = await watchedPage(browser, 'second device', pageErrors);
+    await phone.goto(`${BASE}/admin/`);
+    await phone.locator('#l-email').fill(EMAIL);
+    await phone.locator('#l-pass').fill(PASSWORD);
+    await phone.getByRole('button', { name: 'Войти' }).click();
+    await phone.locator('#l-code').waitFor();
+    await phone.locator('#l-code').fill('000000' === totpAt(secret, Date.now()) ? '111111' : '000000');
+    await phone.getByRole('button', { name: 'Войти' }).click();
+    await phone.getByText('Код не подошёл').waitFor();
+    await shot(phone, '2fa-login-code');
+    // The code used to switch 2FA on cannot be used again; the next one is accepted early (clock drift).
+    await phone.locator('#l-code').fill(totpAt(secret, Date.now() + 30000));
+    await phone.getByRole('button', { name: 'Войти' }).click();
+    await phone.getByRole('heading', { name: 'Заказы' }).waitFor({ timeout: 15000 });
+    if (await phone.locator('#l-code').count()) throw new Error('still on the sign-in form');
+  }
 
   if (pageErrors.length) throw new Error(`page errors:\n${pageErrors.join('\n')}`);
   console.log('E2E passed');

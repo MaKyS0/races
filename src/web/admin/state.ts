@@ -48,7 +48,13 @@ export interface Stats {
   month: { count: number; sum: number };
 }
 
-export const me = signal<{ email: string } | null | undefined>(undefined);
+export interface Me {
+  email: string;
+  /** Two-step sign-in is on. */
+  totp: boolean;
+}
+
+export const me = signal<Me | null | undefined>(undefined);
 export const config = signal<Config | null>(null);
 export const orders = signal<OrderRow[]>([]);
 export const counts = signal<Counts>({ new: 0, confirmed: 0, done: 0, cancelled: 0 });
@@ -67,7 +73,7 @@ export function onAuthError(e: unknown): boolean {
 
 export async function loadMe() {
   try {
-    me.value = await api<{ email: string }>('GET', '/admin/me');
+    me.value = await api<Me>('GET', '/admin/me');
   } catch (e) {
     if (!onAuthError(e)) me.value = null;
   }
